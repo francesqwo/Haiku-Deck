@@ -32,13 +32,22 @@ HaikuDeck-EUR-144/
   Haiku.bin                 engine binary (v12)
   launch.sh                 production launch: native graphics, FIFO present, PVL on
   launch-v12.sh             profiling launch: draw stats, GPU times, MangoHud, perf log
-  launch-v12-mako.sh        optional MAKO 2x frame generation (external install)
+  launch-v12-mako.sh        optional MAKO 2x frame generation (runs setup if missing)
+  setup.sh                  Linux/Deck setup wizard (optional MAKO, default on)
   runtime/lib64/            bundled glibc loader/libraries for older SteamOS
   games/<version>/          game files you built from your own dump (not in repo)
   userdata/haiku/           settings.toml, saves, haiku.log
 ```
 
 - Run `./launch.sh` (or the `Haiku` symlink) from Konsole to see errors.
+- The first run of `launch.sh` / `launch-v12.sh` opens the setup wizard
+  (`setup.sh`): its **MAKO frame generation** component is checked by default
+  and, if accepted, downloads the latest MAKO Renderer Linux archive from the
+  MAKO project on GitHub and installs it into `~/.local` (no game files or
+  MAKO files are shipped with Haiku). Unchecking it or pressing **Skip** leaves
+  it out; the choice is remembered in `userdata/haiku/.setup-done`. Re-run
+  `./setup.sh` any time. `HAIKU_SKIP_SETUP=1` skips the wizard and
+  `FATES_MAKO=0` disables MAKO for a launch.
 - In Steam: **Add a Non-Steam Game**, browse to `HaikuDeck-EUR-144/Haiku`
   (or `launch.sh`), and launch it.
 - `HAIKU_HOME` is set to the bundle folder by `launch.sh`, so settings
@@ -152,25 +161,34 @@ MAKO installation you obtain and install yourself.
 
 How to set it up:
 
-1. Get MAKO Renderer from its own project (see the MAKO Renderer archive /
-   repository at <https://github.com/eugeniosegala/MAKO>) and follow its
-   installer/README. Haiku neither bundles nor downloads it for you.
-2. Make it discoverable in one of these ways:
-   - run MAKO's installer for your user (its usual `~/.local` prefix), or
+1. Run `./setup.sh` (or simply the first launch of `launch.sh` /
+   `launch-v12.sh`). The wizard's **MAKO frame generation** component is
+   checked by default. Clicking **Continue** downloads the latest official
+   MAKO Renderer Linux archive from the MAKO project on GitHub
+   (<https://github.com/eugeniosegala/MAKO>) and unpacks it into `~/.local`
+   (or `--prefix DIR` / `FATES_MAKO_INSTALL_PREFIX`). Clicking **Skip**
+   installs nothing. `setup.sh --install-mako` does the same non-interactively.
+   Haiku neither bundles nor ships MAKO files, and the setup step needs an
+   internet connection.
+2. If you prefer a manual install instead of the wizard, make MAKO
+   discoverable in one of these ways:
+   - run MAKO's own installer for your user (its usual `~/.local` prefix), or
    - unpack the MAKO Renderer archive and point `FATES_MAKO_DIR` at the
      unpacked folder (it must contain
      `share/mako-render/vulkan/implicit_layer.d/VkLayer_MAKO_render.json`),
      or
    - unpack it as a `mako/` folder beside the Haiku executable.
-3. Launch with `./launch-v12-mako.sh` (sets `FATES_MAKO=1` and the fps
-   overlay; it forwards to `launch-v12.sh`). You can also set the variables
-   yourself: `FATES_MAKO=1` and `FATES_MAKO_DIR=<prefix>` with `launch.sh` or
-   `launch-v12.sh`.
+3. Once installed, MAKO is found and enabled by default on every launch (set
+   `FATES_MAKO=0` or `DISABLE_MAKO=1` to turn it off). Launch with
+   `./launch-v12-mako.sh` to force the setup step if it is missing and to add
+   the fps overlay; `launch-v12-mako.sh` forwards to `launch-v12.sh`. You can
+   also set `FATES_MAKO=1` and `FATES_MAKO_DIR=<prefix>` yourself with
+   `launch.sh` or `launch-v12.sh`.
 4. Check the game's stdout or `userdata/haiku/haiku.log` for
    `MAKO Renderer: render layer active; identity=VK_LAYER_MAKO_render`; with
    `FATES_MAKO_OVERLAY=1` MAKO's fps overlay appears while it is active.
-5. Turn it off with `FATES_MAKO=0` or `DISABLE_MAKO=1` (or launch `launch.sh`
-   instead of `launch-v12-mako.sh`).
+5. Turn it off with `FATES_MAKO=0` or `DISABLE_MAKO=1`; `HAIKU_SKIP_SETUP=1`
+   skips the first-run wizard.
 
 Options: `FATES_MAKO_MULTIPLIER=2` (frame multiplier), `FATES_MAKO_OVERLAY=1`
 (fps overlay). The app sets `VK_IMPLICIT_LAYER_PATH`, `VK_INSTANCE_LAYERS`,
@@ -208,6 +226,7 @@ higher real frame rate. Use it if you prefer smoother presentation.
 | `FATES_MAKO` / `FATES_MAKO_DIR` | off | Enable external MAKO layer from prefix |
 | `FATES_MAKO_MULTIPLIER` / `FATES_MAKO_OVERLAY` | 2 / off | MAKO frame multiplier / fps overlay |
 | `HAIKU_DECK` | auto | `1`/`0` forces the Steam Deck default profile |
+| `HAIKU_SKIP_SETUP` | off | `1` skips the first-run `setup.sh` wizard |
 | `HAIKU_HOME` | bundle dir | Portable root for `userdata/` and `cache/` |
 | `ZAKURO_PRESENT_MODE` | fifo | Presentation mode (fifo/mailbox/immediate) |
 
