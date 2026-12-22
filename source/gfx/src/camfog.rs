@@ -72,7 +72,7 @@ fn self_test() -> bool {
     *ON.get_or_init(|| crate::perf::var("FATES_CAMFOG_SELF").is_ok_and(|v| v == "1"))
 }
 
-fn on() -> bool {
+pub(crate) fn on() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| !crate::perf::var("FATES_CAMFOG").is_ok_and(|v| v == "0"))
 }
@@ -276,6 +276,15 @@ pub fn cube_source(src: &str) -> String {
         return src.to_string();
     }
     CUBE_PATCHED.store(true, Ordering::Relaxed);
+    source_patch(src)
+}
+
+/// the fog-depth switch in raster.frag's source, as the prebuilt module's
+/// word patch (raster_frag) has it; the builds compiled from the source
+/// (skybg's cube, pvl's per-vertex lighting) apply it to what they compile
+pub(crate) fn source_patch(src: &str) -> String {
+    const DEPTH: &str = "float fragment_depth() {\n    return gl_FragCoord.z;\n}";
+    const INPUT: &str = "layout(location = 5) in vec4 in_view;";
     src.replace(INPUT, "layout(location = 5) in vec4 in_view;\nlayout(location = 6) in float in_fog;").replace(
         DEPTH,
         "float fragment_depth() {\n    if (fog.y != 0u) {\n        return clamp(uintBitsToFloat(fog.z) - uintBitsToFloat(fog.w) / max(in_fog, uintBitsToFloat(fog.y)), 0.0, 1.0);\n    }\n    return gl_FragCoord.z;\n}",

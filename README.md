@@ -4,6 +4,21 @@
 
 <p align="center"><b>Fire Emblem Fates, recompiled for PC.</b></p>
 
+> [!IMPORTANT]
+> **This is Haiku-Deck, a fork of [tyle-beep/Haiku](https://github.com/tyle-beep/Haiku) with a focus on Steam Deck and native Linux.** All credit for Haiku itself goes to its author, tyle-beep. This fork adds a native Linux port (no Wine or Proton needed) and Steam Deck performance tuning. The `Haiku-Deck` branch tracks upstream `main` (currently 1.4.4) plus the Linux port, originally proposed upstream as [PR #19](https://github.com/tyle-beep/Haiku/pull/19). Everything below this notice is upstream's README, written for the Windows release. The Linux/Deck differences:
+>
+> - **Native Linux build.** The engine builds and runs on x86-64 Linux (developed on SteamOS). The game's code module is `game.so`, loaded with `dlopen` instead of `game.dll`/`LoadLibrary`.
+> - **Headless setup.** `builder/examples/headless.rs` drives the setup CLI (`--check-game`, `--build`, `--make-module`, ...) without the game window.
+> - **Portable folders.** With `HAIKU_HOME` set, settings and saves live in `<home>/userdata/` instead of XDG locations, so a whole install fits in one movable folder.
+> - **Building on Linux** needs Rust, gcc, and the ALSA and libudev development files; SDL3 and Vulkan are loaded at run time. The one-time module build needs `HAIKU_SETUP_TOOLCHAIN` pointing at a directory with `bin/gcc.exe` and `bin/ar.exe` (symlinks to your native gcc/ar work).
+> - **Steam Deck tuning.** The fork carries a Steam Deck profile (`HAIKU_DECK=1/0` override: resolution 2, Full Draw Distance off, 30 fps cap) and these renderer features, all in the engine code and defaults:
+>   - **Per-vertex lighting** (`FATES_GFX_PVL`, strict default in the bundle launch scripts) — moves the 3DS PICA lighting to the vertex stage for eligible draws; baked per-config fragment words persist on disk.
+>   - **Async shadow readback** (`FATES_GFX_SHADOW_ASYNC`, default on) — removes the ~46 ms shadow-update wait on the shared queue; `FATES_GFX_SHADOW_DIV` downscales the map.
+>   - **Translated vertex programs** (`FATES_VSPROG`, default on) — PICA vertex programs are translated to GLSL `shade.vert` builds and compiled in the background, with the interpreter as fallback; v12 **scalarizes** the translated state (`FATES_GFX_VSCALAR=0` restores the old arrays) and v11 uses a **fast vertex multiply** (`FATES_GFX_FASTMUL=0` restores the guarded multiply).
+>   - **Fractional FSR 1.0** (`FATES_GFX_FSR=1.25..4`, off by default — native 853×480 is the default look) and **Full Draw Distance batching** (instanced grass; `FATES_DRAWDIST` override).
+>   - **Optional MAKO 2× frame generation** (external layer, not bundled — `FATES_MAKO=1` + `FATES_MAKO_DIR`), plus profiling knobs (`FATES_GFX_DRAW_STATS`, `FATES_GFX_GPU_TIME`, `FATES_GFX_PERF`, `FATES_SMOOTH_LOG`, `FATES_GFX_PIPELINE_CACHE=0`, `FATES_GFX_BAKE_THREADS`).
+> - **Linux / Steam Deck documentation**: [`docs/deck-guide.md`](docs/deck-guide.md) (running the bundle, all features and environment variables, profiling, Linux build/tests), [`docs/deck-port-summary.md`](docs/deck-port-summary.md) (port status and history), [`docs/deck-performance.md`](docs/deck-performance.md) (measurement log and experiment results).
+
 Haiku is a native Windows port of Fire Emblem Fates Special Edition: the US release, the European release in five languages, and the Japanese release, *Fire Emblem if*. The game's own ARM code is statically recompiled to x86-64, and everything around it, from graphics and audio to files, saves, input and the system services, is native PC code. Nothing is emulated. On top of that it adds what a PC version should have: an options menu, controllers, widescreen and ultrawide, high frame rates, the bottom screen on one display, mods, a randomizer and online battles.
 
 > [!IMPORTANT]
@@ -163,6 +178,10 @@ Your dump is only ever read. Everything Haiku makes stays in its folder.
 ## Building from source
 
 Most players should use the release. To build Haiku yourself you need Windows x64 with Git Bash, Rust (stable), [w64devkit](https://github.com/skeeto/w64devkit) 2.11.0, Python 3 and your own dump.
+
+**Linux / Steam Deck:** the fork builds and runs natively on x86-64 Linux; the bundle layout, runtime knobs and test commands are in [`docs/deck-guide.md`](docs/deck-guide.md). In short: `cargo build --release --manifest-path source/Cargo.toml` produces `source/target/release/Haiku`, and `cargo test --release -p fates-gfx --manifest-path source/Cargo.toml` runs the renderer tests.
+
+The Windows build steps below are upstream's:
 
 - **Haiku.exe** (the engine, Haiku's overrides, which `source/build.rs` compiles in with w64devkit's gcc, and Haiku Setup, the `builder/` library): `cargo build --release --manifest-path source/Cargo.toml`, or `dev/build.sh <name>`. It holds no game code.
 - **The game's code module** (`data\code\game.dll`, what the release builds on the player's PC): `Haiku.exe --make-module <dump or data folder> <out dir>`, or `dev/recomp.sh <name>`, which `dev/build.sh` then puts beside the run.

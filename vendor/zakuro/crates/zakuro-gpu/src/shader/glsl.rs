@@ -76,7 +76,7 @@ pub(crate) fn translate(program: &Program, entry_point: u32, semantics: &[u32; S
 /// the interpreter reads them, the uniforms through `floats` and
 /// `uniform_at`, which the caller defines. What fixes the outputs' places
 /// (the semantics) stays shade.vert's main, read as it runs.
-pub(crate) fn translate_run(program: &Program, entry_point: u32) -> Result<String, String> {
+pub(crate) fn translate_run(program: &Program, entry_point: u32) -> Result<(String, u16), String> {
     let mut translator = Translator::new(program, entry_point)?;
     translator.native = true;
     let length: usize = translator.runs.values().map(|run| run.length() as usize).sum();
@@ -90,6 +90,7 @@ pub(crate) fn translate_run(program: &Program, entry_point: u32) -> Result<Strin
     } else {
         translator.straight(&mut run);
     }
+    let read = translator.read;
     let mut out = String::with_capacity(run.len() + 64);
     out.push_str("void run() {\n");
     if flows {
@@ -97,7 +98,7 @@ pub(crate) fn translate_run(program: &Program, entry_point: u32) -> Result<Strin
     }
     out.push_str(&run);
     out.push_str("}\n");
-    Ok(out)
+    Ok((out, read))
 }
 
 /// a vertex shader in GLSL to SPIR-V for vkCreateShaderModule, or why not.
@@ -463,6 +464,7 @@ impl<'a> Translator<'a> {
         let register = operand.register;
         let value = if register < 0x10 && self.native {
             // introfps: shade.vert's inputs, every register as it reads them
+            self.read |= 1 << register;
             format!("inputs[{register}]")
         } else if register < 0x10 {
             if self.packed & (1 << register) == 0 {

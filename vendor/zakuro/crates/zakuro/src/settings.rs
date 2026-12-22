@@ -398,6 +398,24 @@ pub struct Settings {
     pub pc: PcSettings,
 }
 
+/// deck: whether this PC is a Steam Deck (Jupiter is the LCD model, Galileo
+/// the OLED). The Deck's GPU and CPU are far weaker than a desktop's, so the
+/// desktop defaults below are too heavy for it: on a Deck the defaults are a
+/// lower render resolution, no full draw distance and a 30 pictures-a-second
+/// cap (the game itself runs at 30). HAIKU_DECK=1/0 overrides the detection
+/// (tests, other handhelds, a Deck docked to a desktop GPU). Existing
+/// settings files are never overridden: these defaults only fill in what a
+/// file does not say.
+pub fn is_steam_deck() -> bool {
+    match std::env::var("HAIKU_DECK").as_deref() {
+        Ok("1") | Ok("true") => return true,
+        Ok("0") | Ok("false") => return false,
+        _ => {}
+    }
+    std::fs::read_to_string("/sys/devices/virtual/dmi/id/product_name")
+        .is_ok_and(|name| name.contains("Jupiter") || name.contains("Galileo"))
+}
+
 impl Default for Settings {
     fn default() -> Self {
         Settings {
@@ -405,7 +423,7 @@ impl Default for Settings {
             language: Language::English,
             renderer: Renderer::Vulkan,
             hardware_rasterizer: true,
-            resolution: 3,
+            resolution: if is_steam_deck() { 2 } else { 3 }, // deck
             texture_packs: true,
             frame_interpolation: false,
             recompiled: true,
@@ -559,6 +577,14 @@ fn path() -> Option<PathBuf> {
         var("APPDATA")
     } else if cfg!(target_os = "macos") {
         var("HOME").map(|home| home.join("Library/Application Support"))
+    } else if cfg!(target_os = "linux") {
+        // Haiku's portable Linux folder keeps settings and saves together
+        // under userdata/, as the Windows build does under APPDATA. Without
+        // HAIKU_HOME (plain Zakuro), keep the usual XDG location.
+        var("HAIKU_HOME")
+            .map(|home| home.join("userdata"))
+            .or_else(|| var("XDG_CONFIG_HOME"))
+            .or_else(|| var("HOME").map(|home| home.join(".config")))
     } else {
         var("XDG_CONFIG_HOME").or_else(|| var("HOME").map(|home| home.join(".config")))
     };
@@ -567,6 +593,31 @@ fn path() -> Option<PathBuf> {
 
 #[cfg(test)]
 mod tests {
+    /// deck: the Deck profile fills in the defaults a file does not say, and
+    /// HAIKU_DECK overrides the hardware detection both ways.
+    #[test]
+    fn the_deck_profile_is_opt_in_per_machine() {
+        // SAFETY: single-threaded test binary path; the var is restored.
+        std::env::set_var("HAIKU_DECK", "1");
+        let deck = super::Settings::default();
+        assert_eq!(deck.resolution, 2);
+        assert!(!deck.pc.full_draw_distance);
+        assert_eq!(deck.pc.fps_cap, 30);
+        std::env::set_var("HAIKU_DECK", "0");
+        let desktop = super::Settings::default();
+        assert_eq!(desktop.resolution, 3);
+        assert!(desktop.pc.full_draw_distance);
+        assert_eq!(desktop.pc.fps_cap, 0);
+        std::env::remove_var("HAIKU_DECK");
+        // a file's own values always win over the profile
+        std::env::set_var("HAIKU_DECK", "1");
+        let file: super::Settings = toml::from_str("resolution = 4\n[pc]\nfps_cap = 60\nfull_draw_distance = true\n").expect("parses");
+        assert_eq!(file.resolution, 4);
+        assert_eq!(file.pc.fps_cap, 60);
+        assert!(file.pc.full_draw_distance);
+        std::env::remove_var("HAIKU_DECK");
+    }
+
     /// qol3: a file from before the SpotPass setting went still reads, its
     /// other settings kept, and the line is not written back.
     #[test]
@@ -1275,7 +1326,7 @@ impl Default for PcSettings {
             monitor: 0,
             vsync: true,
             frame_rate: 0,
-            fps_cap: 0,
+            fps_cap: if is_steam_deck() { 30 } else { 0 }, // deck
             aspect: AspectMode::Auto,
             msaa: 1,
             bottom_screen: BottomScreen::Auto, // bottom2
@@ -1326,7 +1377,7 @@ impl Default for PcSettings {
             corrin_s_any: true,
             kana_gender: KanaGender::Ask,
             transition_blur: false, // transblur
-            full_draw_distance: true, // drawdist
+            full_draw_distance: !is_steam_deck(), // drawdist, deck
             online: OnlineSettings::default(), // online
             // pulse
             divine_pulse: false,

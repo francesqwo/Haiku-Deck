@@ -666,13 +666,14 @@ unsafe extern "C" fn hook_frame(ctx: *mut c_void) {
             perf::report(g.stats.frames);
         }
         g.shadow.frame(); // gfx-shadow
+        g.shadow_poll(); // gfx-perf: collect a deferred shadow readback, never waits
         if g.report_every > 0 && g.stats.frames % g.report_every == 0 {
             eprintln!("gfx: {:?}", g.stats);
             // gfx-shadow
             let (s, a) = (&g.shadow, &g.alter);
             eprintln!(
-                "gfx-shadow: passes {} (native only {}), caster meshes {}, maps compared {} (mean {:.3}, worst {:.3}); alterations {} {:?} over {} frames, right-eye copies {}",
-                s.passes, s.replaced, s.casters, s.compared, s.diff_sum / s.compared.max(1) as f64, s.diff_worst, a.recorded, a.by_kind, a.frames, a.executed
+                "gfx-shadow: passes {} (native only {}), caster meshes {}, maps compared {} (mean {:.3}, worst {:.3}), maps deferred {} (updates skipped {}); alterations {} {:?} over {} frames, right-eye copies {}",
+                s.passes, s.replaced, s.casters, s.compared, s.diff_sum / s.compared.max(1) as f64, s.diff_worst, s.deferred, s.skipped, a.recorded, a.by_kind, a.frames, a.executed
             );
             eprintln!("gfx-eft: {:?}", g.eft);
             eprintln!("{}", lines::summary()); // gfx-lines
@@ -948,7 +949,9 @@ impl Gfx {
             keys.push(k);
         }
         self.ensure_readback(); // perf3
-        let Some(renderer) = (if self.side.is_some() { self.side.as_mut() } else { self.renderer.as_mut() }) else { return };
+        self.shadow_poll(); // gfx-perf: collect a ready deferred shadow readback first
+        let side_free = self.shadow.pending_free();
+        let Some(renderer) = (if side_free && self.side.is_some() { self.side.as_mut() } else { self.renderer.as_mut() }) else { return };
         let (uw, uh) = (t.height, t.width);
         let upright = match renderer.render(2, uw, uh, 1.0, Start::Clear([0.0; 4]), 1.0, &cap.draws, &keys, &self.decoded, Finish::Readback) {
             Ok(Output::Pixels(p)) => p,
@@ -2485,19 +2488,43 @@ impl Gfx {
 
     /// perf3: the renderer for pictures the game's thread reads back at once
     /// (shadow maps, icon captures): the side queue's where the device has
-    /// one, else `renderer`.
+    /// one, else (gfx-perf: with FATES_GFX_SHADOW_ASYNC on) a renderer of
+    /// its own on the main queue, else `renderer`.
     pub(crate) fn ensure_readback(&mut self) {
         if self.side.is_none() && !self.side_failed {
-            match self.cache.device.clone().filter(|d| d.side_queue().is_some()).map(Renderer::new_side) {
-                Some(Ok(r)) => {
-                    eprintln!("gfx: shadow maps and captures drawn on a queue of their own");
-                    self.side = Some(r);
-                }
-                Some(Err(e)) => {
-                    eprintln!("gfx: no side-queue renderer, {e}");
+            if let Some(device) = self.cache.device.clone() {
+                if device.side_queue().is_some() {
+                    match Renderer::new_side(device) {
+                        Ok(r) => {
+                            eprintln!("gfx: shadow maps and captures drawn on a queue of their own");
+                            self.side = Some(r);
+                        }
+                        Err(e) => {
+                            eprintln!("gfx: no side-queue renderer, {e}");
+                            self.side_failed = true;
+                        }
+                    }
+                } else if shadow::async_enabled() {
+                    // gfx-perf: no extra queue on this family (RADV exposes one):
+                    // a renderer of its own on the same queue still keeps the
+                    // shadow pass's commands, buffers and fence apart from the
+                    // frame's, so its readback is collected later (shadow_poll)
+                    // without blocking the game's thread behind the frame's present
+                    match Renderer::new_shared(device) {
+                        Ok(r) => {
+                            eprintln!("gfx: shadow maps and captures drawn on a renderer of their own");
+                            self.side = Some(r);
+                        }
+                        Err(e) => {
+                            eprintln!("gfx: no shadow readback renderer, {e}");
+                            self.side_failed = true;
+                        }
+                    }
+                } else {
                     self.side_failed = true;
                 }
-                None => self.side_failed = true,
+            } else {
+                self.side_failed = true;
             }
         }
         if self.side.is_none() {
