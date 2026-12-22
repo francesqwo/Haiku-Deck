@@ -39,6 +39,7 @@
 //!
 //! Env: FATES_GFX_SHADOW=0 turns this off; FATES_GFX_SHADOW_SCALE=n draws
 //! the map at n times its size (default 1, the size parity is measured at);
+//! FATES_GFX_SHADOW_DIV=n draws it at 1/n of its size (gfx-perf);
 //! FATES_GFX_SHADOW_DUMP=dir (with FATES_GFX_SHADOW_DUMP_EVERY, default 60)
 //! writes native and emulated maps in shadow mode (see shadow_compare for
 //! why the emulated one is not readable yet).
@@ -215,6 +216,28 @@ pub struct Surface {
     pub casters: usize,
 }
 
+/// gfx-perf: a native shadow pass submitted to the readback renderer whose
+/// pixels have not been collected yet (`FATES_GFX_SHADOW_ASYNC`).
+struct Pending {
+    color_phys: u32,
+    uw: u32,
+    uh: u32,
+    gauss: bool,
+    offsets: [f32; 4],
+    scale: u32,
+    div: u32,
+    casters: usize,
+}
+
+/// gfx-perf: FATES_GFX_SHADOW_ASYNC=0 makes the shadow pass wait for its
+/// readback as before; default: submit without waiting, keep the previous
+/// map for the receivers meanwhile, and collect the pixels once the fence
+/// has signalled (the game's thread never blocks on the shadow pass).
+pub(crate) fn async_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| crate::perf::var("FATES_GFX_SHADOW_ASYNC").map_or(true, |v| v != "0"))
+}
+
 #[derive(Default)]
 pub struct Shadows {
     pub current: Option<Pass>,
@@ -235,6 +258,12 @@ pub struct Shadows {
     pub compared: u64,
     pub diff_sum: f64,
     pub diff_worst: f64,
+    /// gfx-perf: a shadow pass submitted asynchronously, not read back yet
+    pending: Option<Pending>,
+    /// gfx-perf: passes submitted without waiting / updates skipped because
+    /// the previous readback was still in flight
+    pub deferred: u64,
+    pub skipped: u64,
     dumped: u64,
     warned: bool,
 }
@@ -249,6 +278,11 @@ impl Shadows {
     pub fn frame(&mut self) {
         self.receivers_emulated_last = self.receivers_emulated;
         self.receivers_emulated = false;
+    }
+
+    /// gfx-perf: true when no deferred shadow readback is pending
+    pub fn pending_free(&self) -> bool {
+        self.pending.is_none()
     }
 }
 
@@ -393,35 +427,82 @@ impl crate::Gfx {
             return;
         }
         let scale = std::env::var("FATES_GFX_SHADOW_SCALE").ok().and_then(|v| v.parse::<u32>().ok()).unwrap_or(1).clamp(1, 8);
+        // gfx-perf: FATES_GFX_SHADOW_DIV=n draws the map at 1/n of its size
+        // (default 1): the render, the readback and the CPU blur all shrink
+        // with the square, and a blurred shadow hardly shows the difference
+        let div = std::env::var("FATES_GFX_SHADOW_DIV").ok().and_then(|v| v.parse::<u32>().ok()).unwrap_or(1).clamp(1, 8);
         // the pass starts from FieldShadow::Update's fill of the map
         let clear = fill_color(0x0000_00FF, t.format);
         // perf3: on the side queue, so the game's thread waits for this pass
         // only, not for the frames and pictures in between queued before it
         self.ensure_readback();
-        let Some(renderer) = (if self.side.is_some() { self.side.as_mut() } else { self.renderer.as_mut() }) else { return };
-        let (uw, uh) = (t.height * scale, t.width * scale);
-        let t_render = crate::perf::scope(crate::perf::C::ShadowRender); // gfx-perf
-        let upright = match renderer.render(2, uw, uh, scale as f32, Start::Clear(clear), pass.clear_depth, &pass.draws, &pass.keys, &self.decoded, Finish::Readback) {
-            Ok(Output::Pixels(p)) => p,
-            Ok(_) => return,
-            Err(e) => {
-                eprintln!("gfx-shadow: render failed, {e}");
-                return;
-            }
+        // gfx-perf: a readback renderer of its own means the pass can be
+        // submitted without waiting: the previous map serves the receivers
+        // until the fence has signalled (shadow_async). Compare runs and
+        // the emulated path keep the synchronous readback.
+        let async_ok = async_enabled()
+            && self.side.is_some()
+            && self.mode != Mode::Shadow
+            && crate::perf::var_os("FATES_GFX_SHADOW_COMPARE").is_none();
+        if async_ok && self.shadow.pending.is_some() {
+            // the readback before this one is still in flight: keep the map
+            // the receivers have and let this update go (never wait)
+            self.shadow.skipped += 1;
+            return;
+        }
+        let (uw, uh) = ((t.height * scale / div).max(1), (t.width * scale / div).max(1));
+        let offsets: [f32; 4] = if pass.gauss {
+            std::array::from_fn(|i| f32::from_bits(r32(system, zakuro_core::region::us(LIT_GAUSS_OFFSETS) + 4 * i as u32)))
+        } else {
+            [0.0; 4]
         };
-        drop(t_render);
+        let deferred = async_ok;
+        let finish = if deferred { Finish::ReadbackDeferred } else { Finish::Readback };
+        let rendered = {
+            let Some(renderer) = (if self.side.is_some() { self.side.as_mut() } else { self.renderer.as_mut() }) else { return };
+            let t_render = crate::perf::scope(crate::perf::C::ShadowRender); // gfx-perf
+            let r = renderer.render(2, uw, uh, scale as f32, Start::Clear(clear), pass.clear_depth, &pass.draws, &pass.keys, &self.decoded, finish);
+            drop(t_render);
+            r
+        };
+        match rendered {
+            Ok(Output::Pending) if deferred => {
+                self.shadow.deferred += 1;
+                self.shadow.pending = Some(Pending {
+                    color_phys: t.color_phys,
+                    uw,
+                    uh,
+                    gauss: pass.gauss,
+                    offsets,
+                    scale,
+                    div,
+                    casters: pass.draws.len(),
+                });
+            }
+            Ok(Output::Pixels(p)) if !deferred => {
+                self.shadow_publish(t.color_phys, uw, uh, p, pass.gauss, offsets, scale, div, pass.draws.len());
+            }
+            Ok(_) => {}
+            Err(e) => eprintln!("gfx-shadow: render failed, {e}"),
+        }
+    }
+
+    /// gfx-perf: the blur and publishing half of a shadow pass, once its
+    /// pixels are on the CPU (synchronous readback, or the deferred one
+    /// collected by shadow_poll).
+    #[allow(clippy::too_many_arguments)]
+    fn shadow_publish(&mut self, color_phys: u32, uw: u32, uh: u32, upright: Vec<u8>, gauss: bool, offsets: [f32; 4], scale: u32, div: u32, casters: usize) {
         let _t = crate::perf::scope(crate::perf::C::ShadowBlur); // gfx-perf
         let (mw, mh) = (uh as usize, uw as usize);
         let mut rgba = memory_order(&upright, uw as usize, uh as usize);
-        if pass.gauss {
+        if gauss {
             // the blur works in window order (row 0 at the bottom)
             let row = mw * 4;
             let mut win = vec![0u8; rgba.len()];
             for r in 0..mh {
                 win[(mh - 1 - r) * row..(mh - r) * row].copy_from_slice(&rgba[r * row..(r + 1) * row]);
             }
-            let offsets: [f32; 4] = std::array::from_fn(|i| f32::from_bits(r32(system, zakuro_core::region::us(LIT_GAUSS_OFFSETS) + 4 * i as u32)));
-            crate::blur::gauss(&mut win, mw, mh, scale as f32, offsets); // gfx-perf: the same, faster
+            crate::blur::gauss(&mut win, mw, mh, scale as f32 / div as f32, offsets); // gfx-perf: the same, faster
             for r in 0..mh {
                 rgba[r * row..(r + 1) * row].copy_from_slice(&win[(mh - 1 - r) * row..(mh - r) * row]);
             }
@@ -434,11 +515,11 @@ impl crate::Gfx {
             rgba: Arc::new(Decoded { width: mw as u32, height: mh as u32, rgba, levels: 1 }),
             key,
             frame: self.stats.frames,
-            casters: pass.draws.len(),
+            casters,
         };
-        self.shadow.surfaces.insert(t.color_phys, surface);
+        self.shadow.surfaces.insert(color_phys, surface);
         if self.mode == Mode::Shadow && scale == 1 && std::env::var_os("FATES_GFX_SHADOW_COMPARE").is_some() {
-            self.shadow.compare.push(t.color_phys);
+            self.shadow.compare.push(color_phys);
         }
         // keys of surfaces a few frames old: no frame draws with them now
         while self.shadow.handed.len() > 16 {
@@ -456,6 +537,30 @@ impl crate::Gfx {
                 r.forget_texture(old);
             }
             self.hfr.forget_when_back(old); // rtpace: and those lent to the drawing thread
+        }
+    }
+
+    /// gfx-perf: collects a deferred shadow readback once the readback
+    /// renderer's fence has signalled (once per frame from the frame hook;
+    /// never waits).
+    pub(crate) fn shadow_poll(&mut self) {
+        if self.shadow.pending.is_none() {
+            return;
+        }
+        let Some(renderer) = self.side.as_mut() else {
+            self.shadow.pending = None;
+            return;
+        };
+        match renderer.take_readback() {
+            Ok(None) => {}
+            Ok(Some(pixels)) => {
+                let Some(p) = self.shadow.pending.take() else { return };
+                self.shadow_publish(p.color_phys, p.uw, p.uh, pixels, p.gauss, p.offsets, p.scale, p.div, p.casters);
+            }
+            Err(e) => {
+                eprintln!("gfx-shadow: deferred readback failed, {e}");
+                self.shadow.pending = None;
+            }
         }
     }
 

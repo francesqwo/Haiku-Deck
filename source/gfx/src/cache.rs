@@ -191,13 +191,17 @@ impl SharedCache {
     /// killed halfway leaves the last one whole.
     fn save(&self) {
         let Some(path) = &self.path else { return };
-        let cache = self.cache.lock().unwrap_or_else(|p| p.into_inner());
-        if *cache == ash::vk::PipelineCache::null() || !self.dirty.swap(false, std::sync::atomic::Ordering::AcqRel) {
-            return;
-        }
-        let started = std::time::Instant::now();
-        let Ok(data) = (unsafe { self.device.get_pipeline_cache_data(*cache) }) else { return };
-        drop(cache);
+        // gfx-perf: serialized with pipeline creation on the same device cache
+        let (data, started) = {
+            let _pipe = PIPE_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+            let cache = self.cache.lock().unwrap_or_else(|p| p.into_inner());
+            if *cache == ash::vk::PipelineCache::null() || !self.dirty.swap(false, std::sync::atomic::Ordering::AcqRel) {
+                return;
+            }
+            let started = std::time::Instant::now();
+            let Ok(data) = (unsafe { self.device.get_pipeline_cache_data(*cache) }) else { return };
+            (data, started)
+        };
         let partial = path.with_extension(format!("{}.partial", std::process::id()));
         let ok = path
             .parent()
@@ -290,6 +294,7 @@ impl PipelineDisk {
             // the last renderer on the device: written now, then gone
             shared.save();
             save_keys();
+            let _pipe = PIPE_LOCK.lock().unwrap_or_else(|p| p.into_inner());
             let mut cache = shared.cache.lock().unwrap_or_else(|p| p.into_inner());
             if *cache != ash::vk::PipelineCache::null() {
                 unsafe { device.destroy_pipeline_cache(*cache, None) };
@@ -298,6 +303,11 @@ impl PipelineDisk {
         }
     }
 }
+
+/// gfx-perf: serializes host access to a device's shared VkPipelineCache
+/// (pipeline creation on the frame's and the shadow readback's renderers,
+/// and the cache's save/readback).
+pub(crate) static PIPE_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
 /// smooth: makes a graphics pipeline, noting in the timing log
 /// (FATES_SMOOTH_LOG) how long it took and whether the pipeline cache had
@@ -313,8 +323,13 @@ pub fn make_pipeline(
     let mut feedback = vk::PipelineCreationFeedback::default();
     let mut feedback_info = vk::PipelineCreationFeedbackCreateInfo::default().pipeline_creation_feedback(&mut feedback);
     let info = [info.push_next(&mut feedback_info)];
+    // gfx-perf: one pipeline cache per device is shared by every renderer on
+    // it (the frame's and the shadow readback's); Vulkan wants host access
+    // to a VkPipelineCache serialized
+    let _pipe = PIPE_LOCK.lock().unwrap_or_else(|p| p.into_inner());
     // SAFETY: the caller's create info, with the feedback chained
     let made = unsafe { device.create_graphics_pipelines(cache, &info, None) }.map_err(|(_, e)| e).map(|p| p[0]);
+    drop(_pipe);
     let hit = if !feedback.flags.contains(vk::PipelineCreationFeedbackFlags::VALID) {
         -1
     } else {
@@ -729,5 +744,166 @@ pub fn warm_join() {
     if let Some((stop, thread)) = warm {
         stop.store(true, std::sync::atomic::Ordering::Release);
         let _ = thread.join();
+    }
+}
+
+// ---------------------------------------------------------------------------
+// gfx-perf: baked per-config fragment words (pvl.rs), persisted so no run
+// re-bakes through naga what a previous run already compiled. Naga cannot
+// emit specialization constants, so each per-vertex-lighting config's
+// fragment module is baked from source — once ever, with these words kept.
+// ---------------------------------------------------------------------------
+
+/// a baked module's identity: the source it was baked from (hashed, so a
+/// shader change between builds invalidates the old words) and the config's
+/// specialization constants.
+pub type WordsKey = (u64, [u32; 30]);
+
+/// FNV-1a over bytes: a stable hash for cache keys.
+pub fn fnv1a(bytes: &[u8]) -> u64 {
+    let mut h = 0xcbf2_9ce4_8422_2325u64;
+    for &b in bytes {
+        h ^= b as u64;
+        h = h.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    h
+}
+
+const WORDS_MAGIC: u32 = 0x3157_464e; // "GNW1"
+const WORDS_VERSION: u32 = 1;
+
+/// the words file, beside the pipeline caches (None when the pipeline cache
+/// is off, FATES_GFX_PIPELINE_CACHE=0 — the words follow it).
+fn words_path() -> Option<std::path::PathBuf> {
+    PipelineDisk::path().map(|p| p.with_file_name("fates-gfx-words.bin"))
+}
+
+/// the baked words on disk. A malformed tail keeps what loaded before it.
+pub fn load_words() -> HashMap<WordsKey, Arc<Vec<u32>>> {
+    words_path().map_or_else(HashMap::new, |p| load_words_from(&p))
+}
+
+fn load_words_from(path: &std::path::Path) -> HashMap<WordsKey, Arc<Vec<u32>>> {
+    let mut out = HashMap::new();
+    let Ok(data) = std::fs::read(path) else { return out };
+    if data.len() < 12 {
+        return out;
+    }
+    let u32at = |i: usize| u32::from_le_bytes(data[i..i + 4].try_into().unwrap());
+    if u32at(0) != WORDS_MAGIC || u32at(4) != WORDS_VERSION {
+        return out;
+    }
+    let count = u32at(8) as usize;
+    let mut at = 12usize;
+    for _ in 0..count {
+        if at + 8 + 30 * 4 + 4 > data.len() {
+            break;
+        }
+        let src_hash = u64::from_le_bytes(data[at..at + 8].try_into().unwrap());
+        at += 8;
+        let mut c = [0u32; 30];
+        for w in c.iter_mut() {
+            *w = u32at(at);
+            at += 4;
+        }
+        let n = u32at(at) as usize;
+        at += 4;
+        if n > (1 << 24) || at + n * 4 > data.len() {
+            break;
+        }
+        let mut words = Vec::with_capacity(n);
+        for _ in 0..n {
+            words.push(u32at(at));
+            at += 4;
+        }
+        out.insert((src_hash, c), Arc::new(words));
+    }
+    out
+}
+
+/// the words map to disk, whole, through a partial file so a run killed
+/// halfway leaves the last one whole.
+pub fn save_words(map: &HashMap<WordsKey, Arc<Vec<u32>>>) {
+    if let Some(path) = words_path() {
+        save_words_to(&path, map);
+    }
+}
+
+fn save_words_to(path: &std::path::Path, map: &HashMap<WordsKey, Arc<Vec<u32>>>) {
+    let mut data = Vec::new();
+    data.extend_from_slice(&WORDS_MAGIC.to_le_bytes());
+    data.extend_from_slice(&WORDS_VERSION.to_le_bytes());
+    data.extend_from_slice(&(map.len() as u32).to_le_bytes());
+    for ((src_hash, c), words) in map {
+        data.extend_from_slice(&src_hash.to_le_bytes());
+        for w in c {
+            data.extend_from_slice(&w.to_le_bytes());
+        }
+        data.extend_from_slice(&(words.len() as u32).to_le_bytes());
+        for w in words.iter() {
+            data.extend_from_slice(&w.to_le_bytes());
+        }
+    }
+    let partial = path.with_extension(format!("{}.partial", std::process::id()));
+    let ok = path
+        .parent()
+        .map_or(Ok(()), std::fs::create_dir_all)
+        .and_then(|()| std::fs::write(&partial, &data))
+        .and_then(|()| std::fs::rename(&partial, path));
+    if ok.is_err() {
+        let _ = std::fs::remove_file(&partial);
+    }
+}
+
+#[cfg(test)]
+mod words_tests {
+    use super::*;
+
+    fn temp(name: &str) -> std::path::PathBuf {
+        std::env::temp_dir().join(format!("fates-gfx-words-test-{}-{name}.bin", std::process::id()))
+    }
+
+    #[test]
+    fn fnv1a_known_values() {
+        assert_eq!(fnv1a(b""), 0xcbf2_9ce4_8422_2325);
+        assert_eq!(fnv1a(b"a"), 0xaf63_dc4c_8601_ec8c);
+    }
+
+    #[test]
+    fn words_roundtrip() {
+        let path = temp("roundtrip");
+        let mut map = HashMap::new();
+        map.insert((0x1234u64, [7u32; 30]), Arc::new(vec![1u32, 2, 3, 0x0723_0203]));
+        map.insert((0xabcdu64, [0u32; 30]), Arc::new(Vec::new()));
+        save_words_to(&path, &map);
+        let loaded = load_words_from(&path);
+        assert_eq!(loaded.len(), 2);
+        assert_eq!(loaded.get(&(0x1234u64, [7u32; 30])).unwrap().as_ref(), &vec![1u32, 2, 3, 0x0723_0203]);
+        assert!(loaded.get(&(0xabcdu64, [0u32; 30])).unwrap().is_empty());
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn words_malformed_tail_keeps_what_loaded() {
+        let path = temp("malformed");
+        let mut map = HashMap::new();
+        map.insert((1u64, [3u32; 30]), Arc::new(vec![9u32; 5]));
+        save_words_to(&path, &map);
+        let mut data = std::fs::read(&path).unwrap();
+        data.extend_from_slice(&[0xAA; 40]);
+        data[8..12].copy_from_slice(&2u32.to_le_bytes()); // claim a second entry
+        std::fs::write(&path, &data[..data.len() - 20]).unwrap(); // cut it mid-header
+        let loaded = load_words_from(&path);
+        assert_eq!(loaded.len(), 1);
+        assert_eq!(loaded.get(&(1u64, [3u32; 30])).unwrap().as_ref(), &vec![9u32; 5]);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn words_bad_magic_loads_nothing() {
+        let path = temp("bad-magic");
+        std::fs::write(&path, b"not a words file at all, just garbage........").unwrap();
+        assert!(load_words_from(&path).is_empty());
+        let _ = std::fs::remove_file(&path);
     }
 }

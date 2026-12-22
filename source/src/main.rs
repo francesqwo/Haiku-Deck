@@ -20,6 +20,7 @@ use std::ffi::c_void;
 
 mod console; // qol3
 mod install;
+mod mako; // gfx-perf: optional MAKO frame generation layer
 mod module; // oneexe
 mod updscreen; // updscreen: the game's code built in the game's window
 
@@ -248,6 +249,9 @@ compile_error!("`pure` (the default) and `emulation` exclude each other: build w
 fn main() {
     console::attach(); // qol3: before anything is printed
     console::wait_for_restart(); // qol3: the Mods screen's restart
+    // gfx-perf: before any Vulkan instance is made (the loader reads these
+    // when it creates one)
+    mako::enable_if_available();
     // Portable, process-local storage. This runs before the runtime creates
     // threads and does not change the user's Windows environment.
     // FATES_ROOT overrides the portable folder, for development runs

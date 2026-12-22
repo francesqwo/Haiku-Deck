@@ -50,6 +50,9 @@ pub struct Spec {
     pub samples: u32,
     pub shading: f32,
     pub batch: bool,
+    /// gfx-perf: the fragment specialization constants the pipeline was made
+    /// with (shaded.rs's frag_constants); None: the generic DYNAMIC build
+    pub frag: Option<[u32; 30]>,
 }
 
 /// makes a pipeline from a spec with the vertex shader given (shaded.rs's
@@ -122,12 +125,185 @@ fn batch_reads(run: &str) -> String {
     out
 }
 
+/// gfx-perf: main's input-register loop fetches only the registers the
+/// translated program reads (plus register 0, which the haze epilogue reads
+/// as the normal), rather than all sixteen from the vertex buffer
+fn fetch_inputs(after: &str, read: u16) -> String {
+    let all = "    for (uint r = 0u; r < 16u; r++) {\n        inputs[r] = input_register(r);\n    }\n";
+    if !after.contains(all) {
+        return after.to_owned();
+    }
+    let mut lines = String::new();
+    for r in 0..16u16 {
+        if r == 0 || read & (1 << r) != 0 {
+            lines.push_str(&format!("    inputs[{r}] = input_register({r}u);\n"));
+        }
+    }
+    after.replacen(all, &lines, 1)
+}
+
+/// gfx-perf: rewrite `array[N]` to a scalar variable `prefixN` (N constant).
+/// Marks every index used in `used`; returns None if any index is not a
+/// small constant (the program then stays on the array path).
+fn rename_indexed(src: &str, array: &str, prefix: &str, used: &mut [bool; 16]) -> Option<String> {
+    let needle = format!("{array}[");
+    let mut out = String::with_capacity(src.len());
+    let mut rest = src;
+    while let Some(at) = rest.find(&needle) {
+        out.push_str(&rest[..at]);
+        let after = &rest[at + needle.len()..];
+        let digits = after.bytes().take_while(u8::is_ascii_digit).count();
+        if digits == 0 || digits > 2 || after.as_bytes().get(digits) != Some(&b']') {
+            return None;
+        }
+        let idx: usize = after[..digits].parse().ok()?;
+        out.push_str(prefix);
+        out.push_str(&after[..digits]);
+        rest = &after[digits + 1..];
+        if idx < 16 {
+            used[idx] = true;
+        } else {
+            return None;
+        }
+    }
+    out.push_str(rest);
+    Some(out)
+}
+
+/// remove one top-level function (by its signature prefix) from a template;
+/// a translated shader does not need the interpreter's helpers
+fn strip_function(mut src: String, signature: &str) -> String {
+    let Some(at) = src.find(signature) else {
+        return src;
+    };
+    let line_start = src[..at].rfind('\n').map(|i| i + 1).unwrap_or(0);
+    let Some(open_rel) = src[at..].find('{') else {
+        return src;
+    };
+    let open = at + open_rel;
+    let mut depth = 0i32;
+    let mut end = None;
+    for (i, c) in src[open..].bytes().enumerate() {
+        match c {
+            b'{' => depth += 1,
+            b'}' => {
+                depth -= 1;
+                if depth == 0 {
+                    end = Some(open + i + 1);
+                    break;
+                }
+            }
+            _ => {}
+        }
+    }
+    if let Some(mut e) = end {
+        if src.as_bytes().get(e) == Some(&b'\n') {
+            e += 1;
+        }
+        let mut out = String::with_capacity(src.len());
+        out.push_str(&src[..line_start]);
+        out.push_str(&src[e..]);
+        src = out;
+    }
+    src
+}
+
+/// gfx-perf: translated programs with scalar inputs/temps/outputs instead of
+/// the 16-entry vec4 arrays: constant-index registers become ordinary
+/// variables so the compiler sees their real liveness (the arrays forced
+/// 256 VGPRs, the hardware cap, and spilled SGPRs). The dead interpreter
+/// helpers are dropped with them.
+fn scalarize(before: &str, run: &str, after: &str, read: u16, uniform: &str) -> Option<String> {
+    let mut temps = [false; 16];
+    let mut outputs_used = [false; 16];
+    let mut inputs_used = [false; 16];
+    let run = rename_indexed(run, "temps", "t", &mut temps)?;
+    let run = rename_indexed(&run, "outputs", "o", &mut outputs_used)?;
+    let run = rename_indexed(&run, "inputs", "i", &mut inputs_used)?;
+    if run.contains("temps[") || run.contains("outputs[") || run.contains("inputs[") {
+        return None;
+    }
+    let _ = read;
+
+    let mut after = after.to_owned();
+    let loop_all = "    for (uint r = 0u; r < 16u; r++) {\n        inputs[r] = input_register(r);\n    }\n";
+    if !after.contains(loop_all) {
+        return None;
+    }
+    let mut fetch = String::new();
+    for r in 0..16usize {
+        if r == 0 || inputs_used[r] {
+            fetch.push_str(&format!("    i{r} = input_register({r}u);\n"));
+        }
+    }
+    after = after.replacen(loop_all, &fetch, 1);
+    let loop_init = "    for (int i = 0; i < 16; i++) {\n        temps[i] = vec4(0.0, 0.0, 0.0, 1.0);\n        outputs[i] = vec4(0.0);\n    }\n";
+    if !after.contains(loop_init) {
+        return None;
+    }
+    after = after.replacen(loop_init, "", 1);
+    after = after.replace("inputs[0]", "i0");
+    if after.contains("inputs[") || after.contains("temps[") {
+        return None;
+    }
+
+    let mut before = before.to_owned();
+    for sig in [
+        "vec4 source(uint register",
+        "vec4 operand(uint descriptor",
+        "void write_masked(uint register",
+        "bool compare(uint mode",
+        "bool flow_condition(uint word",
+        "void arithmetic(uint word",
+        "void multiply_add(uint word",
+    ] {
+        before = strip_function(before, sig);
+    }
+    for r in 0..16usize {
+        if r == 0 || inputs_used[r] {
+            before.push_str(&format!("vec4 i{r};\n"));
+        }
+    }
+
+    let mut decl = String::new();
+    for (i, used) in temps.iter().enumerate() {
+        if *used {
+            decl.push_str(&format!("    vec4 t{i} = vec4(0.0, 0.0, 0.0, 1.0);\n"));
+        }
+    }
+    for (i, used) in outputs_used.iter().enumerate() {
+        if *used {
+            decl.push_str(&format!("    vec4 o{i} = vec4(0.0);\n"));
+        }
+    }
+    let head = "void run() {\n";
+    let run = run.strip_prefix(head)?;
+    let mut run = format!("{head}{decl}{run}");
+    let mut copies = String::new();
+    for i in 0..16usize {
+        if outputs_used[i] {
+            copies.push_str(&format!("    outputs[{i}] = o{i};\n"));
+        } else {
+            copies.push_str(&format!("    outputs[{i}] = vec4(0.0);\n"));
+        }
+    }
+    let close = run.rfind('}')?;
+    run.insert_str(close, &copies);
+    Some(format!("{before}{uniform}{run}\n{after}"))
+}
+
 /// a program's whole translated shade.vert, or why it stays interpreted
 pub fn source(templates: &Templates, program: &[u32], entry: u32, batch: bool) -> Result<String, String> {
-    let run = zakuro_gpu::shader::translate_native_run(program, entry)?;
+    let (run, read) = zakuro_gpu::shader::translate_native_run(program, entry)?;
     let run = if batch { batch_reads(&run) } else { run };
     let (before, after) = split(if batch { &templates.batch } else { &templates.plain }).ok_or("shade.vert has no run() to replace")?;
-    Ok(format!("{before}{}{run}\n{after}", uniform_helpers(batch)))
+    let uniform = uniform_helpers(batch);
+    if crate::perf::var("FATES_GFX_VSCALAR").ok().as_deref() != Some("0") {
+        if let Some(scalar) = scalarize(&before, &run, &after, read, &uniform) {
+            return Ok(scalar);
+        }
+    }
+    Ok(format!("{before}{uniform}{run}\n{}", fetch_inputs(&after, read)))
 }
 
 /// dev (FATES_VSPROG_ALT=1): every other top-screen render interpreted, the

@@ -9,6 +9,7 @@ use ash::vk;
 use zakuro_gpu::native3d;
 
 use super::{glsl_to_spirv, vkerr, Buffer, Decoded, Image, Renderer};
+use super::pvl;
 use crate::prim::{Sampling, TexRef};
 use crate::scene::{Key, Mip, Shaded};
 
@@ -19,7 +20,23 @@ pub(super) struct ShadedGpu {
     fs: vk::ShaderModule,
     /// gfx-final: the depth-writing build (Key::writes_depth)
     fs_depth: vk::ShaderModule,
-    pipelines: HashMap<Key, vk::Pipeline>,
+    /// gfx-perf: the per-vertex lighting vertex build (pvl.rs); None when
+    /// pvl is off or it did not build
+    vs_lit: Option<vk::ShaderModule>,
+    /// gfx-perf: both pvl builds exist, so frag_constants may select mode 3
+    pvl_ok: bool,
+    pipelines: HashMap<(Key, Option<[u32; 30]>), vk::Pipeline>, // gfx-perf: + the fragment constants
+    /// gfx-perf: the generic build per key — what a draw uses until its
+    /// specialized pipeline finishes compiling on the worker
+    generic: HashMap<Key, vk::Pipeline>,
+    /// gfx-perf: specialized compiles off the render thread (a new combiner
+    /// config must not stall a frame for its compile)
+    pipe_jobs: Option<std::sync::mpsc::Sender<PipeJob>>,
+    pipe_done: std::sync::mpsc::Receiver<PipeDone>,
+    pending: std::collections::HashSet<(Key, Option<[u32; 30]>)>,
+    failed: std::collections::HashSet<(Key, Option<[u32; 30]>)>,
+    pipe_quit: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    pipe_worker: Option<std::thread::JoinHandle<()>>,
     /// drawdist: shade.vert for batches of tufts (drawdist.rs), its own
     /// pipelines; every other draw keeps the plain shade.vert
     vs_batch: vk::ShaderModule,
@@ -38,6 +55,17 @@ pub(super) struct ShadedGpu {
 }
 
 const ALIGN: u64 = 256;
+
+impl ShadedGpu {
+    /// gfx-perf: stops the specialized-pipeline worker (Renderer's Drop).
+    pub(super) fn pipe_stop(&mut self) {
+        self.pipe_quit.store(true, std::sync::atomic::Ordering::Relaxed);
+        self.pipe_jobs = None; // disconnect the inbox
+        if let Some(w) = self.pipe_worker.take() {
+            let _ = w.join();
+        }
+    }
+}
 
 /// shade.vert with its position turned upright, as the 2D layer's vertex
 /// shader turns the PICA's portrait framebuffer.
@@ -77,7 +105,23 @@ fn upright_shade_vert_from(source: &str) -> String {
     // camfog: the game camera's fog depth (camfog.rs)
     let src = patch(&src, "camfog block", crate::camfog::SHADE_VERT_BLOCK.0, crate::camfog::SHADE_VERT_BLOCK.1);
     let src = patch(&src, "camfog out", crate::camfog::SHADE_VERT_OUT.0, crate::camfog::SHADE_VERT_OUT.1);
-    patch(&src, "camfog main", crate::camfog::SHADE_VERT_MAIN.0, crate::camfog::SHADE_VERT_MAIN.1)
+    let src = patch(&src, "camfog main", crate::camfog::SHADE_VERT_MAIN.0, crate::camfog::SHADE_VERT_MAIN.1);
+    // gfx-perf: the NaN-guarded multiply (zero rather than NaN for zero times
+    // infinity) puts isnan checks on every multiply of every vertex program;
+    // the guard is only observable where an operand is inf or NaN, which the
+    // game's vertex data does not hold, so the plain product is the same
+    // picture for a good deal less vertex work. FATES_GFX_FASTMUL=0 keeps the
+    // guarded multiply (dev A/B).
+    if crate::perf::var("FATES_GFX_FASTMUL").ok().as_deref() != Some("0") {
+        patch(
+            &src,
+            "fast multiply",
+            "float multiply(float a, float b) {\n    float product = a * b;\n    return isnan(product) && !isnan(a) && !isnan(b) ? 0.0 : product;\n}",
+            "float multiply(float a, float b) {\n    return a * b;\n}",
+        )
+    } else {
+        src
+    }
 }
 
 /// drawdist: the shade.vert of batches of tufts, their instances' places
@@ -173,8 +217,10 @@ impl Renderer {
             sampler_binding(0),
             sampler_binding(1),
             sampler_binding(2),
-            buffer_binding(3, vk::DescriptorType::UNIFORM_BUFFER, vk::ShaderStageFlags::FRAGMENT),
-            buffer_binding(4, vk::DescriptorType::STORAGE_BUFFER, vk::ShaderStageFlags::FRAGMENT),
+            // gfx-perf: the Draw block and the Tables are read by the vertex
+            // stage too, when a pipeline carries pvl's per-vertex lighting
+            buffer_binding(3, vk::DescriptorType::UNIFORM_BUFFER, vk::ShaderStageFlags::FRAGMENT | vk::ShaderStageFlags::VERTEX),
+            buffer_binding(4, vk::DescriptorType::STORAGE_BUFFER, vk::ShaderStageFlags::FRAGMENT | vk::ShaderStageFlags::VERTEX),
             buffer_binding(5, vk::DescriptorType::STORAGE_BUFFER, vk::ShaderStageFlags::VERTEX),
             buffer_binding(6, vk::DescriptorType::STORAGE_BUFFER, vk::ShaderStageFlags::VERTEX),
             buffer_binding(7, vk::DescriptorType::STORAGE_BUFFER, vk::ShaderStageFlags::VERTEX),
@@ -206,6 +252,33 @@ impl Renderer {
                 .device
                 .create_shader_module(&vk::ShaderModuleCreateInfo::default().code(&fs_depth_words), None)
                 .map_err(vkerr("raster.frag depth module"))?;
+            // gfx-perf: the per-vertex lighting builds (pvl.rs): the lit
+            // vertex module and the fragment source the worker bakes per
+            // config; either missing means mode 3 is never selected
+            let (vs_lit, pvl_src) = if pvl::mode() != 0 {
+                let vs_lit = match glsl_to_spirv(&pvl::vertex_source(&upright_shade_vert()), naga::ShaderStage::Vertex) {
+                    Ok(code) => Some(
+                        self.device
+                            .create_shader_module(&vk::ShaderModuleCreateInfo::default().code(&code), None)
+                            .map_err(vkerr("pvl shade.vert module"))?,
+                    ),
+                    Err(e) => {
+                        eprintln!("gfx-perf: the per-vertex lighting vertex shader does not build: {e}");
+                        None
+                    }
+                };
+                let src = match pvl::fragment_source() {
+                    Ok(s) => Some(s),
+                    Err(e) => {
+                        eprintln!("gfx-perf: the per-vertex lighting fragment source does not build: {e}");
+                        None
+                    }
+                };
+                (vs_lit, src)
+            } else {
+                (None, None)
+            };
+            let pvl_ok = vs_lit.is_some() && pvl_src.is_some();
             // drawdist
             let vs_batch_code = glsl_to_spirv(&batch_shade_vert(), naga::ShaderStage::Vertex).inspect_err(|e| eprintln!("gfx: drawdist's shade.vert does not compile, {e}"))?;
             let vs_batch = self
@@ -224,13 +297,37 @@ impl Renderer {
                     (Err(e), _) | (_, Err(e)) => eprintln!("gfx: the cube-map raster.frag does not build, {e}"),
                 }
             }
+            // gfx-perf: specialized fragment pipelines compile on a worker;
+            // a draw falls back to the generic build until its own is ready
+            let (pipe_tx, pipe_rx) = std::sync::mpsc::channel::<PipeJob>();
+            let (done_tx, done_rx) = std::sync::mpsc::channel::<PipeDone>();
+            let pipe_quit = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let pipe_render_pass = self.render_pass;
+            let pipe_worker = {
+                let device = self.device.clone();
+                let quit = pipe_quit.clone();
+                std::thread::Builder::new()
+                    .name("shaded pipelines".to_owned())
+                    .spawn(move || pipe_work(device, layout, vs, fs, fs_depth, vs_lit, pvl_src, pipe_render_pass, pipe_rx, done_tx, quit))
+                    .ok()
+            };
+            let pipe_jobs = pipe_worker.as_ref().map(|_| pipe_tx);
             self.shaded = Some(ShadedGpu {
                 set_layout,
                 layout,
                 vs,
                 fs,
                 fs_depth,
+                vs_lit,
+                pvl_ok,
                 pipelines: HashMap::new(),
+                generic: HashMap::new(),
+                pipe_jobs,
+                pipe_done: done_rx,
+                pending: std::collections::HashSet::new(),
+                failed: std::collections::HashSet::new(),
+                pipe_quit,
+                pipe_worker,
                 vs_batch,
                 pipelines_batch: HashMap::new(),
                 fs_cube,
@@ -255,7 +352,7 @@ impl Renderer {
             let (device, render_pass) = (self.device.clone(), self.render_pass);
             crate::cache::warm_start(move |bytes| {
                 let Some(key) = key_from(bytes) else { return true };
-                if let Ok(pipeline) = make_shaded(&device, vk::PipelineCache::null(), key, layout, vs, fs, fs_depth, render_pass) {
+                if let Ok(pipeline) = make_shaded(&device, vk::PipelineCache::null(), key, layout, vs, fs, fs_depth, render_pass, None) {
                     // made here and used by no one (inside shaded_init's unsafe)
                     device.destroy_pipeline(pipeline, None);
                 }
@@ -265,7 +362,8 @@ impl Renderer {
         Ok(())
     }
 
-    fn shaded_pipeline(&mut self, key: Key, batch: bool, cube: bool) -> Result<vk::Pipeline, String> {
+    fn shaded_pipeline(&mut self, s: &Shaded, batch: bool, cube: bool) -> Result<vk::Pipeline, String> {
+        let key = s.key;
         let render_pass = self.render_pass;
         let g = self.shaded.as_mut().unwrap();
         // skybg: a cube map's draw, the cube build of raster.frag (not on
@@ -276,11 +374,11 @@ impl Renderer {
             }
             let _t = crate::perf::scope(crate::perf::C::Pipeline);
             let (layout, vs) = (g.layout, g.vs);
-            let p = make_shaded(&self.device, self.pipeline_disk.cache, key, layout, vs, fs, fs_depth, render_pass)
+            let p = make_shaded(&self.device, self.pipeline_disk.cache, key, layout, vs, fs, fs_depth, render_pass, None)
                 .map_err(|e| format!("shaded cube pipeline: {e:?}"))?;
             self.pipeline_disk.created(&self.device);
             self.shaded.as_mut().unwrap().pipelines_cube.insert(key, p);
-            self.shaded.as_mut().unwrap().progs.note(p, crate::vsprog::Spec { key, layout, fs, fs_depth, render_pass, samples: 1, shading: 0.0, batch: false }); // introfps
+            self.shaded.as_mut().unwrap().progs.note(p, crate::vsprog::Spec { key, layout, fs, fs_depth, render_pass, samples: 1, shading: 0.0, batch: false, frag: None }); // introfps
             return Ok(p);
         }
         // drawdist: a batch of tufts, its own shade.vert (not on the made-ahead list)
@@ -290,27 +388,71 @@ impl Renderer {
             }
             let _t = crate::perf::scope(crate::perf::C::Pipeline);
             let (layout, vs, fs, fs_depth) = (g.layout, g.vs_batch, g.fs, g.fs_depth);
-            let p = make_shaded(&self.device, self.pipeline_disk.cache, key, layout, vs, fs, fs_depth, render_pass)
+            let p = make_shaded(&self.device, self.pipeline_disk.cache, key, layout, vs, fs, fs_depth, render_pass, None)
                 .map_err(|e| format!("shaded pipeline: {e:?}"))?;
             self.pipeline_disk.created(&self.device);
             self.shaded.as_mut().unwrap().pipelines_batch.insert(key, p);
-            self.shaded.as_mut().unwrap().progs.note(p, crate::vsprog::Spec { key, layout, fs, fs_depth, render_pass, samples: 1, shading: 0.0, batch: true }); // introfps
+            self.shaded.as_mut().unwrap().progs.note(p, crate::vsprog::Spec { key, layout, fs, fs_depth, render_pass, samples: 1, shading: 0.0, batch: true, frag: None }); // introfps
             return Ok(p);
         }
-        if let Some(&p) = g.pipelines.get(&key) {
+        // gfx-perf: drain the worker's completed compiles
+        while let Ok(done) = g.pipe_done.try_recv() {
+            g.pending.remove(&done.map_key);
+            match done.result {
+                Ok(p) => {
+                    g.pipelines.insert(done.map_key, p);
+                    // introfps: the translated twin can be made now — but
+                    // not for a per-vertex lighting pipeline (pvl.rs): its
+                    // twin would use the unlit vertex build while the
+                    // fragment reads the lit varyings
+                    if done.map_key.1.is_none_or(|c| c[26] != 3) {
+                        let (layout, fs, fs_depth) = (g.layout, g.fs, g.fs_depth);
+                        g.progs.note(p, crate::vsprog::Spec { key: done.map_key.0, layout, fs, fs_depth, render_pass, samples: 1, shading: 0.0, batch: false, frag: done.map_key.1 });
+                    }
+                }
+                Err(e) => {
+                    eprintln!("gfx-perf: a specialized shaded pipeline failed to compile: {e}");
+                    g.failed.insert(done.map_key);
+                }
+            }
+        }
+        // gfx-perf: the combiner stages compiled into the pipeline (DYNAMIC
+        // off) instead of interpreted per pixel; the cache key carries the
+        // constants, so draws that shade differently never share a pipeline
+        let frag = frag_constants(s, g.pvl_ok);
+        let map_key = (key, frag);
+        if let Some(&p) = g.pipelines.get(&map_key) {
             return Ok(p);
         }
-        let _t = crate::perf::scope(crate::perf::C::Pipeline); // gfx-perf
-        // smooth: made by make_shaded, which the warm thread shares; the key
-        // goes on the list the next run makes ahead
-        let (layout, vs, fs, fs_depth) = (g.layout, g.vs, g.fs, g.fs_depth);
-        let p = make_shaded(&self.device, self.pipeline_disk.cache, key, layout, vs, fs, fs_depth, render_pass)
-            .map_err(|e| format!("shaded pipeline: {e:?}"))?;
-        crate::cache::note_shaded_key(key_bytes(&key));
-        self.pipeline_disk.created(&self.device);
-        self.shaded.as_mut().unwrap().pipelines.insert(key, p);
-        self.shaded.as_mut().unwrap().progs.note(p, crate::vsprog::Spec { key, layout, fs, fs_depth, render_pass, samples: 1, shading: 0.0, batch: false }); // introfps
-        Ok(p)
+        // the generic build draws the frame while the specialized pipeline
+        // compiles on the worker — a new config must not stall the frame
+        let generic = match g.generic.get(&key) {
+            Some(&p) => p,
+            None => {
+                let _t = crate::perf::scope(crate::perf::C::Pipeline); // gfx-perf
+                let (layout, vs, fs, fs_depth) = (g.layout, g.vs, g.fs, g.fs_depth);
+                let p = make_shaded(&self.device, self.pipeline_disk.cache, key, layout, vs, fs, fs_depth, render_pass, None)
+                    .map_err(|e| format!("shaded pipeline: {e:?}"))?;
+                // smooth: the key goes on the list the next run makes ahead
+                crate::cache::note_shaded_key(key_bytes(&key));
+                self.pipeline_disk.created(&self.device);
+                g.generic.insert(key, p);
+                p
+            }
+        };
+        if let Some(c) = frag {
+            let jobs = g.pipe_jobs.clone();
+            if !g.pending.contains(&map_key) && !g.failed.contains(&map_key) {
+                if let Some(jobs) = jobs {
+                    if jobs.send(PipeJob { map_key, key, frag: c }).is_ok() {
+                        g.pending.insert(map_key);
+                    } else {
+                        g.pipe_jobs = None; // the worker is gone; stay generic
+                    }
+                }
+            }
+        }
+        Ok(generic)
     }
 
     /// msaa: a shaded pipeline for `render_pass` at `samples`, each sample
@@ -320,10 +462,10 @@ impl Renderer {
         let (layout, vs, fs, fs_depth) = (g.layout, if batch { g.vs_batch } else { g.vs }, g.fs, g.fs_depth); // drawdist: batch
         // skybg: a cube map's draw
         let (fs, fs_depth) = g.fs_cube.filter(|_| cube && !batch).unwrap_or((fs, fs_depth));
-        let p = make_shaded_at(&self.device, self.pipeline_disk.cache, key, layout, vs, fs, fs_depth, render_pass, samples, shading)
+        let p = make_shaded_at(&self.device, self.pipeline_disk.cache, key, layout, vs, fs, fs_depth, render_pass, samples, shading, None, None)
             .map_err(|e| format!("shaded msaa pipeline: {e:?}"))?;
         self.pipeline_disk.created(&self.device);
-        self.shaded.as_mut().unwrap().progs.note(p, crate::vsprog::Spec { key, layout, fs, fs_depth, render_pass, samples, shading, batch }); // introfps
+        self.shaded.as_mut().unwrap().progs.note(p, crate::vsprog::Spec { key, layout, fs, fs_depth, render_pass, samples, shading, batch, frag: None }); // introfps
         Ok(p)
     }
 
@@ -395,7 +537,7 @@ impl Renderer {
         samples: u32, // msaa
     ) -> Result<Prepared, String> {
         // msaa: into the samples with a pipeline made for them
-        let pipeline = if samples > 1 { self.msaa_shaded_pipeline(s, samples)? } else { self.shaded_pipeline(s.key, crate::drawdist::is_batch(s), crate::skybg::is_cube(s))? };
+        let pipeline = if samples > 1 { self.msaa_shaded_pipeline(s, samples)? } else { self.shaded_pipeline(s, crate::drawdist::is_batch(s), crate::skybg::is_cube(s))? };
         // introfps: its vertex program translated, once that pipeline is made
         let pipeline = self.shaded.as_mut().unwrap().progs.pipeline(s, pipeline);
         // perf3: the words as their bytes in place (little-endian, as the
@@ -715,6 +857,238 @@ fn key_from(b: &crate::cache::KeyBytes) -> Option<Key> {
     })
 }
 
+/// gfx-perf: a specialized pipeline to compile off the render thread.
+struct PipeJob {
+    map_key: (Key, Option<[u32; 30]>),
+    key: Key,
+    frag: [u32; 30],
+}
+
+struct PipeDone {
+    map_key: (Key, Option<[u32; 30]>),
+    result: Result<vk::Pipeline, String>,
+}
+
+/// gfx-perf: the workers that compile specialized shaded pipelines.
+///
+/// The naga bakes (pure CPU) run on a pool of threads — FATES_GFX_BAKE_THREADS,
+/// default 3 — while pipeline creation stays on this thread with its own
+/// pipeline cache, loaded from and saved to its own file, so the render
+/// thread never waits on the driver's cache lock (the same reason the warm
+/// thread compiles with a null cache, shaded_init's note) and so the
+/// compiles persist across runs. A pvl config's baked fragment words persist
+/// in fates-gfx-words.bin (cache.rs): a config is baked once ever, not once
+/// per run.
+#[allow(clippy::too_many_arguments)]
+fn pipe_work(
+    device: ash::Device,
+    layout: vk::PipelineLayout,
+    vs: vk::ShaderModule,
+    fs: vk::ShaderModule,
+    fs_depth: vk::ShaderModule,
+    vs_lit: Option<vk::ShaderModule>,
+    pvl_src: Option<String>,
+    render_pass: vk::RenderPass,
+    inbox: std::sync::mpsc::Receiver<PipeJob>,
+    outbox: std::sync::mpsc::Sender<PipeDone>,
+    quit: std::sync::Arc<std::sync::atomic::AtomicBool>,
+) {
+    use std::sync::atomic::Ordering;
+    let path = if std::env::var("FATES_GFX_PIPELINE_CACHE").is_ok_and(|v| v == "0") {
+        None
+    } else {
+        std::env::var_os("LOCALAPPDATA")
+            .or_else(|| std::env::var_os("HOME"))
+            .filter(|v| !v.is_empty())
+            .map(|dir| std::path::PathBuf::from(dir).join("haiku").join("pipelines").join("fates-gfx-shaded.bin"))
+    };
+    let data = path.as_ref().and_then(|p| std::fs::read(p).ok()).filter(|d| d.len() < (256 << 20)).unwrap_or_default();
+    let cache = unsafe { device.create_pipeline_cache(&vk::PipelineCacheCreateInfo::default().initial_data(&data), None) }
+        .or_else(|_| unsafe { device.create_pipeline_cache(&vk::PipelineCacheCreateInfo::default(), None) })
+        .unwrap_or(vk::PipelineCache::null());
+    let save = |cache: vk::PipelineCache| {
+        let Some(path) = &path else { return };
+        let Ok(data) = (unsafe { device.get_pipeline_cache_data(cache) }) else { return };
+        let partial = path.with_extension(format!("{}.partial", std::process::id()));
+        let ok = path
+            .parent()
+            .map_or(Ok(()), std::fs::create_dir_all)
+            .and_then(|()| std::fs::write(&partial, &data))
+            .and_then(|()| std::fs::rename(&partial, path));
+        if ok.is_err() {
+            let _ = std::fs::remove_file(&partial);
+        }
+    };
+
+    // gfx-perf: the baked pvl fragment words, persisted across runs
+    let words = std::sync::Arc::new(std::sync::Mutex::new(crate::cache::load_words()));
+    let words_dirty = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let src_hash = pvl_src.as_ref().map(|s| crate::cache::fnv1a(s.as_bytes()));
+    let pvl_src = pvl_src.map(std::sync::Arc::new);
+
+    // a job whose fragment is ready: Ok(Some(words)) builds a pvl module from
+    // them, Ok(None) goes through the specialization-constants path, Err is
+    // a failed bake (the draw stays generic, as a failed compile does)
+    struct Ready {
+        job: PipeJob,
+        baked: Result<Option<std::sync::Arc<Vec<u32>>>, String>,
+    }
+    let (ready_tx, ready_rx) = std::sync::mpsc::channel::<Ready>();
+
+    // the bake pool: jobs come off the shared inbox, the bakes themselves
+    // run without any lock held
+    let bakers = std::env::var("FATES_GFX_BAKE_THREADS").ok().and_then(|v| v.parse::<usize>().ok()).unwrap_or(3).max(1);
+    let inbox = std::sync::Arc::new(std::sync::Mutex::new(inbox));
+    let mut pool = Vec::new();
+    for _ in 0..bakers {
+        let inbox = inbox.clone();
+        let ready_tx = ready_tx.clone();
+        let words = words.clone();
+        let words_dirty = words_dirty.clone();
+        let quit = quit.clone();
+        let pvl_src = pvl_src.clone();
+        let spawned = std::thread::Builder::new().name("shaded bake".to_owned()).spawn(move || loop {
+            if quit.load(Ordering::Relaxed) {
+                break;
+            }
+            let job = inbox.lock().unwrap_or_else(|p| p.into_inner()).recv_timeout(std::time::Duration::from_millis(500));
+            let job = match job {
+                Ok(job) => job,
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => continue,
+                Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
+            };
+            let baked = if job.frag[26] == 3 {
+                // a per-vertex lighting config (pvl.rs) bakes its constants
+                // into a fragment module of its own (naga cannot emit
+                // specialization constants)
+                match (&pvl_src, src_hash) {
+                    (Some(src), Some(src_hash)) => {
+                        let key = (src_hash, job.frag);
+                        let found = words.lock().unwrap_or_else(|p| p.into_inner()).get(&key).cloned();
+                        match found {
+                            Some(w) => Ok(Some(w)),
+                            None => match pvl::compile_baked(src, &job.frag) {
+                                Ok(w) => {
+                                    let w = std::sync::Arc::new(w);
+                                    words.lock().unwrap_or_else(|p| p.into_inner()).insert(key, w.clone());
+                                    words_dirty.store(true, Ordering::Release);
+                                    Ok(Some(w))
+                                }
+                                Err(e) => Err(format!("pvl fragment bake: {e}")),
+                            },
+                        }
+                    }
+                    _ => Err("the pvl builds are missing".to_owned()),
+                }
+            } else {
+                Ok(None)
+            };
+            if ready_tx.send(Ready { job, baked }).is_err() {
+                break;
+            }
+        });
+        match spawned {
+            Ok(thread) => pool.push(thread),
+            Err(_) => break,
+        }
+    }
+    drop(ready_tx);
+
+    // pipeline creation, on this one thread with its own cache
+    let mut dirty = false;
+    // gfx-perf: the per-vertex lighting fragment modules, one per config
+    let mut pvl_modules: HashMap<[u32; 30], vk::ShaderModule> = HashMap::new();
+    loop {
+        if quit.load(Ordering::Relaxed) {
+            break;
+        }
+        match ready_rx.recv_timeout(std::time::Duration::from_millis(1500)) {
+            Ok(Ready { job, baked }) => {
+                let r = match baked {
+                    Ok(Some(w)) => {
+                        let module = match pvl_modules.get(&job.frag) {
+                            Some(&m) => Ok(m),
+                            None => (unsafe { device.create_shader_module(&vk::ShaderModuleCreateInfo::default().code(&w), None) })
+                                .map_err(|e| format!("pvl fragment module: {e:?}"))
+                                .map(|m| {
+                                    pvl_modules.insert(job.frag, m);
+                                    m
+                                }),
+                        };
+                        module.and_then(|m| match vs_lit {
+                            Some(vs_lit) => {
+                                make_shaded_at(&device, cache, job.key, layout, vs_lit, fs, fs_depth, render_pass, 1, 0.0, Some(&job.frag), Some(m))
+                                    .map_err(|e| format!("{e:?}"))
+                            }
+                            None => Err("the pvl builds are missing".to_owned()),
+                        })
+                    }
+                    Ok(None) => make_shaded(&device, cache, job.key, layout, vs, fs, fs_depth, render_pass, Some(&job.frag)).map_err(|e| format!("{e:?}")),
+                    Err(e) => Err(e),
+                };
+                dirty = true;
+                let _ = outbox.send(PipeDone { map_key: job.map_key, result: r });
+            }
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                if dirty && cache != vk::PipelineCache::null() {
+                    save(cache);
+                    dirty = false;
+                }
+                if words_dirty.swap(false, Ordering::AcqRel) {
+                    crate::cache::save_words(&words.lock().unwrap_or_else(|p| p.into_inner()));
+                }
+            }
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
+        }
+    }
+    if dirty && cache != vk::PipelineCache::null() {
+        save(cache);
+    }
+    if words_dirty.swap(false, Ordering::AcqRel) {
+        crate::cache::save_words(&words.lock().unwrap_or_else(|p| p.into_inner()));
+    }
+    for thread in pool {
+        let _ = thread.join();
+    }
+    if cache != vk::PipelineCache::null() {
+        unsafe { device.destroy_pipeline_cache(cache, None) };
+    }
+}
+
+/// gfx-perf: raster.frag's specialization constants for a draw, computed
+/// from its Draw block (native3d::draw_block's word layout) — the same
+/// mapping hardware.rs uses for the emulated GPU's pipelines, masked to
+/// the bits the shader reads so draws that differ elsewhere share a
+/// pipeline. With DYNAMIC off (c[29] = 0) the combiner stages compile
+/// into the pipeline instead of being interpreted per pixel; stage
+/// colors, buffer color, alpha reference, unit state, lights and fog
+/// stay per-draw uniform data, as the shader still reads them there.
+/// Computed at pipeline-selection time from the final Shaded, so later
+/// mutations of the block (freecam's overlay) are captured. None: the
+/// block is too short — the draw goes generically. `pvl_available` says the
+/// per-vertex fragment build exists (pvl.rs); without it mode 3 is never
+/// selected.
+fn frag_constants(s: &Shaded, pvl_available: bool) -> Option<[u32; 30]> {
+    let d = &s.draw;
+    if d.len() < 65 {
+        return None;
+    }
+    let mut c = [0u32; 30];
+    for i in 0..6 {
+        c[i] = d[8 * i] & 0x0FFF_0FFF; // sources
+        c[6 + i] = d[8 * i + 1] & 0x0077_7FFF; // operands
+        c[12 + i] = d[8 * i + 2] & 0x000F_000F; // combiners
+        c[18 + i] = d[8 * i + 4] & 0x0003_0003; // scales
+    }
+    c[24] = d[48] & 0xFF00; // buffer updates (fog keeps the word's low bits)
+    c[25] = (d[51] & 0x2307) | if s.key.procedural { 0x400 } else { 0 }; // texture config
+    c[26] = pvl::mode_for(d, s.key.lighting, s.key.writes_depth, if pvl_available { pvl::mode() } else { 0 });
+    c[27] = d[50] & 0x71; // alpha test enable/function (the reference stays uniform data)
+    c[28] = (d[64] & 3) | if s.key.writes_depth { 4 } else { 0 }; // depth mode + the build's marker
+    c[29] = 0; // DYNAMIC off
+    Some(c)
+}
+
 /// smooth: makes the shaded pipeline for a key (the method above and the
 /// warm thread, which makes listed ones ahead through the same cache).
 #[allow(clippy::too_many_arguments)]
@@ -727,14 +1101,15 @@ fn make_shaded(
     fs: vk::ShaderModule,
     fs_depth: vk::ShaderModule,
     render_pass: vk::RenderPass,
+    frag: Option<&[u32; 30]>,
 ) -> Result<vk::Pipeline, vk::Result> {
-    make_shaded_at(device, cache, key, layout, vs, fs, fs_depth, render_pass, 1, 0.0)
+    make_shaded_at(device, cache, key, layout, vs, fs, fs_depth, render_pass, 1, 0.0, frag, None)
 }
 
 /// introfps: a translated vertex program's pipeline, made as its
 /// interpreter pipeline was (vsprog.rs's worker)
 fn make_translated(device: &ash::Device, cache: vk::PipelineCache, spec: &crate::vsprog::Spec, vs: vk::ShaderModule) -> Result<vk::Pipeline, vk::Result> {
-    make_shaded_at(device, cache, spec.key, spec.layout, vs, spec.fs, spec.fs_depth, spec.render_pass, spec.samples, spec.shading)
+    make_shaded_at(device, cache, spec.key, spec.layout, vs, spec.fs, spec.fs_depth, spec.render_pass, spec.samples, spec.shading, spec.frag.as_ref(), None)
 }
 
 /// msaa: make_shaded at `samples`, shading `shading` of them apart (0:
@@ -751,28 +1126,54 @@ fn make_shaded_at(
     render_pass: vk::RenderPass,
     samples: u32,
     shading: f32,
+    frag: Option<&[u32; 30]>,
+    // gfx-perf: a per-vertex lighting fragment module (pvl.rs), its
+    // constants already baked into it — the pipeline then carries no
+    // specialization info and `vs` is the lit vertex build
+    baked_fs: Option<vk::ShaderModule>,
 ) -> Result<vk::Pipeline, vk::Result> {
-    // raster.frag's specialization: the generic build, which reads the
-    // combiners and the rest from the Draw block, with lighting and the
-    // procedural texture as constants
-    let mut constants = [0u32; 30];
-    constants[25] = if key.procedural { 0x400 } else { 0 };
-    constants[26] = key.lighting as u32;
-    // gfx-final: with the depth-writing build's bit, as the hardware
-    // renderer's generic pipelines carry it
-    constants[28] = 2 | if key.writes_depth { 4 } else { 0 };
-    constants[29] = 1;
+    // raster.frag's specialization constants: the draw's own (gfx-perf:
+    // frag_constants, DYNAMIC off — the combiners compiled in), or the
+    // generic build, which reads the combiners and the rest from the Draw
+    // block, with lighting and the procedural texture as constants
+    let constants: [u32; 30] = match frag {
+        Some(c) => *c,
+        None => {
+            let mut c = [0u32; 30];
+            c[25] = if key.procedural { 0x400 } else { 0 };
+            c[26] = key.lighting as u32;
+            // gfx-final: with the depth-writing build's bit, as the hardware
+            // renderer's generic pipelines carry it
+            c[28] = 2 | if key.writes_depth { 4 } else { 0 };
+            c[29] = 1;
+            c
+        }
+    };
     let entries: Vec<vk::SpecializationMapEntry> =
         (0..30u32).map(|i| vk::SpecializationMapEntry::default().constant_id(i).offset(i * 4).size(4)).collect();
     let data: Vec<u8> = constants.iter().flat_map(|c| c.to_le_bytes()).collect();
     let spec = vk::SpecializationInfo::default().map_entries(&entries).data(&data);
+    // gfx-perf: a baked per-vertex lighting module carries its constants in
+    // the source, so the pipeline gets no specialization info at all
+    let mut fragment = vk::PipelineShaderStageCreateInfo::default()
+        .stage(vk::ShaderStageFlags::FRAGMENT)
+        .module(match baked_fs {
+            Some(m) => m,
+            None => {
+                if key.writes_depth {
+                    fs_depth
+                } else {
+                    fs
+                }
+            }
+        }) // gfx-final: the depth-writing build
+        .name(c"main");
+    if baked_fs.is_none() {
+        fragment = fragment.specialization_info(&spec);
+    }
     let stages = [
         vk::PipelineShaderStageCreateInfo::default().stage(vk::ShaderStageFlags::VERTEX).module(vs).name(c"main"),
-        vk::PipelineShaderStageCreateInfo::default()
-            .stage(vk::ShaderStageFlags::FRAGMENT)
-            .module(if key.writes_depth { fs_depth } else { fs }) // gfx-final
-            .name(c"main")
-            .specialization_info(&spec),
+        fragment,
     ];
     let vertex_input = vk::PipelineVertexInputStateCreateInfo::default();
     let topology = match key.topology {

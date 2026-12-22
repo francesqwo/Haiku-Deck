@@ -39,6 +39,7 @@ extern volatile uint32_t moflexhd_counting;
 extern void moflexhd_note(uint32_t kind, uint64_t cycles, uint32_t pixels);
 enum { MOFLEXHD_DECODE, MOFLEXHD_DEBLOCK, MOFLEXHD_UNDEBLOCKED };
 
+#ifdef _WIN32
 __declspec(dllimport) void *__stdcall GetCurrentThread(void);
 __declspec(dllimport) int __stdcall QueryThreadCycleTime(void *thread, uint64_t *cycles);
 
@@ -47,6 +48,17 @@ static uint64_t moflexhd_cycles(void) {
     QueryThreadCycleTime(GetCurrentThread(), &cycles);
     return cycles;
 }
+#else
+/* Linux: Haiku's own build. Thread CPU time in nanoseconds, which
+ * moflexhd_note takes as well as cycles ("cycles or nanoseconds"). */
+#include <time.h>
+
+static uint64_t moflexhd_cycles(void) {
+    struct timespec ts;
+    clock_gettime(CLOCK_THREAD_CPUTIME_ID, &ts);
+    return (uint64_t)ts.tv_sec * 1000000000u + (uint64_t)ts.tv_nsec;
+}
+#endif
 
 /* words: the thread's cycles at the call, low and high, and the pixels */
 static void moflexhd_timed(Context *ctx, const uint32_t *words, uint32_t kind) {
@@ -58,22 +70,40 @@ static void moflexhd_decoded(Context *ctx, const uint32_t *words) { moflexhd_tim
 static void moflexhd_deblocked(Context *ctx, const uint32_t *words) { moflexhd_timed(ctx, words, MOFLEXHD_DEBLOCK); }
 
 /* issues #7: the HD filter's wall time */
+#ifdef _WIN32
 __declspec(dllimport) int __stdcall QueryPerformanceCounter(int64_t *count);
 __declspec(dllimport) int __stdcall QueryPerformanceFrequency(int64_t *frequency);
-#define HD_DEBLOCK_MAX_US 18000u
-#define HD_DEBLOCK_RETRY 64u
-static uint32_t hd_deblock_us;   /* the running average, microseconds (0: none yet) */
-static uint32_t hd_undeblocked;  /* HD pictures shown undeblocked since the last measured */
-static int hd_deblock_rule = -1; /* 1 deblock HD where affordable, 0 never (FATES_MOVIE_DEBLOCK_HD=0) */
 static int64_t hd_now(void) {
     int64_t count = 0;
     QueryPerformanceCounter(&count);
     return count;
 }
+static int64_t hd_frequency(void) {
+    int64_t frequency = 0;
+    QueryPerformanceFrequency(&frequency);
+    return frequency;
+}
+#else
+/* Linux: Haiku's own build. CLOCK_MONOTONIC wall time in nanoseconds, with a
+ * frequency of 1e9, so the microsecond math in moflexhd_hd_deblocked is
+ * unchanged. */
+#include <time.h>
+static int64_t hd_now(void) {
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (int64_t)ts.tv_sec * 1000000000 + ts.tv_nsec;
+}
+static int64_t hd_frequency(void) { return 1000000000; }
+#endif
+#define HD_DEBLOCK_MAX_US 18000u
+#define HD_DEBLOCK_RETRY 64u
+static uint32_t hd_deblock_us;   /* the running average, microseconds (0: none yet) */
+static uint32_t hd_undeblocked;  /* HD pictures shown undeblocked since the last measured */
+static int hd_deblock_rule = -1; /* 1 deblock HD where affordable, 0 never (FATES_MOVIE_DEBLOCK_HD=0) */
 /* words: cycles at the call low, high, pixels, QPC at the call low, high */
 static void moflexhd_hd_deblocked(Context *ctx, const uint32_t *words) {
     static int64_t frequency;
-    if (!frequency) QueryPerformanceFrequency(&frequency);
+    if (!frequency) frequency = hd_frequency();
     int64_t start = (int64_t)(words[3] | (uint64_t)words[4] << 32);
     uint64_t us = frequency > 0 ? (uint64_t)(hd_now() - start) * 1000000u / (uint64_t)frequency : 0;
     if (us > 1000000u) us = 1000000u;

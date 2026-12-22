@@ -23,6 +23,10 @@ mod post;
 mod upload;
 // msaa: the displays drawn multisampled (the options' Anti-Aliasing)
 mod msaa;
+// gfx-perf: FSR 1.0 upscale of a low-res render into the present image
+mod fsr;
+// gfx-perf: per-vertex lighting for the shaded draws (option A)
+mod pvl;
 
 const VERTEX_GLSL: &str = r#"#version 450
 layout(location = 0) in vec3 a_pos;
@@ -308,6 +312,122 @@ void main() {
 }
 "#;
 
+/// gfx-perf: the fragment shader's feature bits (draw_variant): a draw's
+/// pipeline uses the uber-shader with the features it doesn't use compiled
+/// out. F: the polygon offset's gl_FragDepth write — the write disables the
+/// GPU's early depth test for the whole pass, and most draws have no offset
+/// (the value written would be the interpolated depth unchanged). A: the
+/// alpha test's discard, which also keeps early-Z off. T1/T2: the t1/t2
+/// texture fetches, when no combiner stage selects them (pick()'s sources:
+/// 3 = t0, 4 = t1, 5 = t2). S: the mapsprites 5x5 area-aware sampling loop.
+/// B: the alpha-weighted bilinear rewrite. S and B are the update word's
+/// bits (update_bits), so a draw whose bits are clear never enters them.
+pub(crate) const V_FRAGDEPTH: u8 = 1;
+pub(crate) const V_ALPHATEST: u8 = 2;
+pub(crate) const V_T1: u8 = 4;
+pub(crate) const V_T2: u8 = 8;
+pub(crate) const V_SHARP: u8 = 16;
+pub(crate) const V_BILINEAR: u8 = 32;
+
+/// the uber-shader in one variant: FRAGMENT_GLSL with the pieces a draw
+/// doesn't need cut out. A piece not found leaves the full shader in place
+/// — still correct, only slower — and says so on stderr.
+fn fragment_glsl(variant: u8) -> String {
+    let mut s = FRAGMENT_GLSL.replace("\r\n", "\n");
+    fn cut(s: &mut String, piece: &str, to: &str, name: &str) {
+        let before = s.len();
+        *s = s.replace(piece, to);
+        if s.len() == before {
+            eprintln!("gfx-perf: fragment variant piece not found: {name}");
+        }
+    }
+    if variant & V_T1 == 0 {
+        cut(&mut s, "vec4 t1 = texture(sampler2D(tex1, samp1), v_uv);", "vec4 t1 = vec4(0.0);", "t1 fetch");
+    }
+    if variant & V_T2 == 0 {
+        cut(&mut s, "vec4 t2 = texture(sampler2D(tex2, samp2), v_uv);", "vec4 t2 = vec4(0.0);", "t2 fetch");
+    }
+    if variant & V_ALPHATEST == 0 {
+        cut(
+            &mut s,
+            "ivec4 at = ivec4(pv[b + 25]);\n    if (at.x != 0) {\n        float a8 = floor(outc.a * 255.0 + 0.5);\n        if (!compare(at.y, a8, float(at.z))) {\n            discard;\n        }\n    }\n",
+            "",
+            "alpha test",
+        );
+    }
+    if variant & V_FRAGDEPTH == 0 {
+        cut(&mut s, "gl_FragDepth = clamp(gl_FragCoord.z + pv[b + 25].w, 0.0, 1.0);", "", "frag depth");
+    }
+    // the two sampling blocks are entered only under the update word's bits
+    // (update_bits); a clear bit means the condition is always false, so the
+    // block is compiled out by constant-folding the condition to false.
+    if variant & V_BILINEAR == 0 {
+        cut(
+            &mut s,
+            "if ((int(pv[b + 23].w) & 2) != 0 && textureQueryLevels(sampler2D(tex0, samp0)) == 1) {",
+            "if (false) {",
+            "bilinear rewrite",
+        );
+    }
+    if variant & V_SHARP == 0 {
+        cut(
+            &mut s,
+            "if ((sharp & 1) != 0 && textureQueryLevels(sampler2D(tex0, samp0)) == 1) {",
+            "if (false) {",
+            "mapsprites loop",
+        );
+    }
+    s
+}
+
+/// the combiner's texture units in use (FRAGMENT_GLSL's pick: 4 = t1, 5 = t2).
+fn combiner_textures(d: &Draw) -> (bool, bool) {
+    let mut t1 = false;
+    let mut t2 = false;
+    for st in &d.combiner.stages {
+        for &src in st.src_rgb.iter().chain(st.src_a.iter()) {
+            t1 |= src == 4;
+            t2 |= src == 5;
+        }
+    }
+    (t1, t2)
+}
+
+/// the update word's bits the sampling blocks check (render()'s Params):
+/// unit 0's mapsprites bit and the alpha-weighted bilinear bit.
+fn update_bits(d: &Draw, scale: f32) -> (bool, bool) {
+    let Some((_, s)) = &d.textures[0] else { return (false, false) };
+    let sharp = s.sharp && (scale > 1.5 || s.linear_mag);
+    let bilinear = edge_clamp(d, scale) && scale > 1.5 && s.linear_mag;
+    (sharp, bilinear)
+}
+
+/// gfx-perf: the variant a draw's pipeline needs (fragment_glsl).
+fn draw_variant(d: &Draw, scale: f32) -> u8 {
+    let mut v = 0;
+    if d.depth_offset != 0.0 {
+        v |= V_FRAGDEPTH;
+    }
+    if d.alpha_test {
+        v |= V_ALPHATEST;
+    }
+    let (t1, t2) = combiner_textures(d);
+    if t1 {
+        v |= V_T1;
+    }
+    if t2 {
+        v |= V_T2;
+    }
+    let (sharp, bilinear) = update_bits(d, scale);
+    if sharp {
+        v |= V_SHARP;
+    }
+    if bilinear {
+        v |= V_BILINEAR;
+    }
+    v
+}
+
 /// The emulated picture under a hybrid frame, drawn from its GPU image
 /// (`area`: where the screen lies in it, as texture coordinates).
 const BLIT_VERTEX_GLSL: &str = r#"#version 450
@@ -348,6 +468,10 @@ pub enum Start<'a> {
 pub enum Finish {
     /// read back to the CPU
     Readback,
+    /// gfx-perf: copied to the staging buffer and submitted without
+    /// waiting; `take_readback` returns the pixels once the fence has
+    /// signalled (a readback the game's thread need not block for)
+    ReadbackDeferred,
     /// copied to an image the presenter samples (general layout)
     Present,
     /// gfx-perf: left in the display's target (transfer-source layout),
@@ -357,6 +481,8 @@ pub enum Finish {
 
 pub enum Output {
     Pixels(Vec<u8>),
+    /// gfx-perf: Finish::ReadbackDeferred, in flight
+    Pending,
     /// the image view, its width and height
     Screen(vk::ImageView, u32, u32),
     /// gfx-perf: Finish::Keep
@@ -403,6 +529,118 @@ struct PipeKey {
     cull: u8,
     /// msaa: the samples the pipeline draws (1: the renderer's own pass)
     samples: u8,
+    /// gfx-perf: the fragment shader variant (draw_variant)
+    variant: u8,
+}
+
+/// gfx-perf: per-display draw statistics for FATES_GFX_DRAW_STATS=1: how
+/// many draws a frame has and which of the fragment shader's expensive
+/// paths they take (the alpha test's discard, the polygon offset's
+/// gl_FragDepth write, the t1/t2 fetches, the mapsprites 5x5 loop and the
+/// alpha-weighted bilinear rewrite), so a performance run says where the
+/// GPU time goes before any shader is changed.
+#[derive(Default)]
+struct DrawStats {
+    frames: u64,
+    /// frames in the current window (frames keeps the run's total)
+    window: u64,
+    draws: u64,
+    indices: u64,
+    alpha_test: u64,
+    depth_offset: u64,
+    uses_t1: u64,
+    uses_t2: u64,
+    sharp_loop: u64,
+    bilinear: u64,
+    blended: u64,
+    depth_test: u64,
+    depth_write: u64,
+    shaded: u64,
+    post: u64,
+    // of the shaded (3D mesh) draws, their pipeline key's features
+    sh_writes_depth: u64,
+    sh_lighting: u64,
+    /// gfx-perf: shaded draws whose lighting went per-vertex (pvl.rs)
+    sh_pvl: u64,
+    sh_procedural: u64,
+    sh_depth_write: u64,
+    sh_blend: u64,
+    sh_indices: u64,
+}
+
+fn draw_stats(disp: usize, scale: f32, draws: &[Draw]) {
+    static STATS: std::sync::OnceLock<std::sync::Mutex<HashMap<usize, DrawStats>>> = std::sync::OnceLock::new();
+    let all = STATS.get_or_init(|| std::sync::Mutex::new(HashMap::new()));
+    let mut all = all.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+    let s = all.entry(disp).or_default();
+    s.frames += 1;
+    s.window += 1;
+    for d in draws {
+        s.draws += 1;
+        s.indices += d.indices.len() as u64;
+        s.alpha_test += d.alpha_test as u64;
+        s.depth_offset += (d.depth_offset != 0.0) as u64;
+        s.blended += d.blend.enable as u64;
+        s.depth_test += d.depth_test as u64;
+        s.depth_write += d.depth_write as u64;
+        s.shaded += d.shaded.is_some() as u64;
+        s.post += d.post.is_some() as u64;
+        // the combiner's sources: 3 = t0, 4 = t1, 5 = t2 (FRAGMENT_GLSL's pick)
+        let (t1, t2) = combiner_textures(d);
+        s.uses_t1 += t1 as u64;
+        s.uses_t2 += t2 as u64;
+        // the update word's bits: the mapsprites loop and the bilinear rewrite
+        let (sharp, bilinear) = update_bits(d, scale);
+        s.sharp_loop += sharp as u64;
+        s.bilinear += bilinear as u64;
+        if let Some(sh) = &d.shaded {
+            let k = &sh.key;
+            s.sh_writes_depth += k.writes_depth as u64;
+            s.sh_lighting += k.lighting as u64;
+            s.sh_pvl += (pvl::mode_for(&sh.draw, k.lighting, k.writes_depth, pvl::mode()) == 3) as u64;
+            s.sh_procedural += k.procedural as u64;
+            s.sh_depth_write += k.depth_write as u64;
+            s.sh_blend += k.blend.is_some() as u64;
+            s.sh_indices += sh.indices.len() as u64;
+        }
+    }
+    if s.window % 120 == 0 && s.draws > 0 {
+        let pct = |n: u64| 100.0 * n as f64 / s.draws as f64;
+        let sh_pct = |n: u64| if s.shaded > 0 { 100.0 * n as f64 / s.shaded as f64 } else { 0.0 };
+        eprintln!(
+            "gfx-draw-stats: disp {disp} over {} frames: draws/frame {:.1}, indices/frame {:.0} | alpha_test {:.0}% depth_offset {:.0}% uses_t1 {:.0}% uses_t2 {:.0}% sharp_loop {:.0}% bilinear {:.0}% | blended {:.0}% depth_test {:.0}% depth_write {:.0}% shaded {:.0}% post {:.0}%",
+            s.frames,
+            s.draws as f64 / s.window as f64,
+            s.indices as f64 / s.window as f64,
+            pct(s.alpha_test),
+            pct(s.depth_offset),
+            pct(s.uses_t1),
+            pct(s.uses_t2),
+            pct(s.sharp_loop),
+            pct(s.bilinear),
+            pct(s.blended),
+            pct(s.depth_test),
+            pct(s.depth_write),
+            pct(s.shaded),
+            pct(s.post),
+        );
+        if s.shaded > 0 {
+            eprintln!(
+                "gfx-draw-stats: disp {disp} shaded {}/frame, indices/frame {:.0} | of shaded: depth_build {:.0}% lighting {:.0}% pvl {:.0}% procedural {:.0}% depth_write {:.0}% blended {:.0}%",
+                s.shaded / s.window,
+                s.sh_indices as f64 / s.window as f64,
+                sh_pct(s.sh_writes_depth),
+                sh_pct(s.sh_lighting),
+                sh_pct(s.sh_pvl),
+                sh_pct(s.sh_procedural),
+                sh_pct(s.sh_depth_write),
+                sh_pct(s.sh_blend),
+            );
+        }
+        let frames = s.frames;
+        *s = DrawStats::default();
+        s.frames = frames;
+    }
 }
 
 struct Image {
@@ -452,7 +690,9 @@ pub struct Renderer {
     layout: vk::PipelineLayout,
     descriptor_pool: vk::DescriptorPool,
     vs: vk::ShaderModule,
-    fs: vk::ShaderModule,
+    /// gfx-perf: the fragment module per variant (fragment_glsl), compiled
+    /// on first use
+    fs: HashMap<u8, vk::ShaderModule>,
     pipelines: HashMap<PipeKey, vk::Pipeline>,
     samplers: HashMap<Sampling, vk::Sampler>,
     /// hdpacks: the 2D layer's samplers for pictures with smaller sizes
@@ -487,12 +727,17 @@ pub struct Renderer {
     pub(crate) pipeline_disk: crate::cache::PipelineDisk,
     /// gfx-perf: the last submission was not waited for
     in_flight: bool,
+    /// gfx-perf: bytes a Finish::ReadbackDeferred render copied into the
+    /// staging buffer, read by `take_readback` once its fence has signalled
+    pending_readback: Option<usize>,
     /// gfx-perf: texture uploads waiting for the frame's commands
     uploads: upload::Uploads,
     /// msaa: the multisampled scratch and its pipelines (render/msaa.rs)
     msaa: Option<msaa::MsaaGpu>,
     /// msaa: FATES_GFX_GPU_TIME's timestamps (render/msaa.rs)
     gpu_timer: Option<msaa::GpuTimer>,
+    /// gfx-perf: FSR 1.0 upscale state, built on first use (render/fsr.rs)
+    fsr: Option<fsr::Fsr>,
     /// perf3: this renderer draws the pictures in between (hfr.rs), whose
     /// sample count msaa.rs may cap (between_samples)
     pub between: bool,
@@ -709,13 +954,9 @@ impl Renderer {
                 .map_err(vkerr("descriptor pool"))?;
 
             let vs_code = glsl_to_spirv(VERTEX_GLSL, naga::ShaderStage::Vertex)?;
-            let fs_code = glsl_to_spirv(FRAGMENT_GLSL, naga::ShaderStage::Fragment)?;
             let vs = device
                 .create_shader_module(&vk::ShaderModuleCreateInfo::default().code(&vs_code), None)
                 .map_err(vkerr("vertex module"))?;
-            let fs = device
-                .create_shader_module(&vk::ShaderModuleCreateInfo::default().code(&fs_code), None)
-                .map_err(vkerr("fragment module"))?;
 
             // the blit of the emulated picture under a hybrid frame
             let blit_bindings = [
@@ -798,7 +1039,7 @@ impl Renderer {
                 layout,
                 descriptor_pool,
                 vs,
-                fs,
+                fs: HashMap::new(), // gfx-perf: per variant, on first use
                 pipelines: HashMap::new(),
                 samplers: HashMap::new(),
                 hd_samplers: HashMap::new(), // hdpacks
@@ -823,9 +1064,11 @@ impl Renderer {
                 post: None,
                 pipeline_disk, // gfx-perf
                 in_flight: false,
+                pending_readback: None, // gfx-perf
                 uploads: Default::default(),
                 msaa: None, // msaa
                 gpu_timer: None, // msaa
+                fsr: None, // gfx-perf
                 between: false, // perf3
             };
             renderer.white = renderer.upload_image(1, 1, &[255, 255, 255, 255])?;
@@ -969,6 +1212,29 @@ impl Renderer {
             self.device.destroy_image(image.image, None);
             self.device.free_memory(image.memory, None);
         }
+    }
+
+    /// gfx-perf: the pixels of a Finish::ReadbackDeferred render once its
+    /// submission has finished; None while it is still in flight. Never
+    /// waits: the fence is only polled.
+    pub fn take_readback(&mut self) -> Result<Option<Vec<u8>>, String> {
+        let Some(pixels) = self.pending_readback else { return Ok(None) };
+        if !self.in_flight {
+            return Ok(None);
+        }
+        let done = unsafe { self.device.get_fence_status(self.fence) }.map_err(vkerr("fence status"))?;
+        if !done {
+            return Ok(None);
+        }
+        unsafe {
+            self.device.reset_fences(&[self.fence]).map_err(vkerr("reset fence"))?;
+        }
+        self.in_flight = false;
+        self.images_free();
+        let mut out = vec![0u8; pixels];
+        unsafe { std::ptr::copy_nonoverlapping(self.staging.as_ref().unwrap().ptr, out.as_mut_ptr(), pixels) };
+        self.pending_readback = None;
+        Ok(Some(out))
     }
 
     /// gfx-perf: waits for a submission left in flight, before the command
@@ -1281,9 +1547,20 @@ impl Renderer {
             return Ok(p);
         }
         let _t = crate::perf::scope(crate::perf::C::Pipeline); // gfx-perf
+        // gfx-perf: the fragment module in the key's variant, compiled once
+        if !self.fs.contains_key(&key.variant) {
+            let code = glsl_to_spirv(&fragment_glsl(key.variant), naga::ShaderStage::Fragment)?;
+            let m = unsafe {
+                self.device
+                    .create_shader_module(&vk::ShaderModuleCreateInfo::default().code(&code), None)
+                    .map_err(vkerr("fragment module"))?
+            };
+            self.fs.insert(key.variant, m);
+        }
+        let fs = self.fs[&key.variant];
         let stages = [
             vk::PipelineShaderStageCreateInfo::default().stage(vk::ShaderStageFlags::VERTEX).module(self.vs).name(c"main"),
-            vk::PipelineShaderStageCreateInfo::default().stage(vk::ShaderStageFlags::FRAGMENT).module(self.fs).name(c"main"),
+            vk::PipelineShaderStageCreateInfo::default().stage(vk::ShaderStageFlags::FRAGMENT).module(fs).name(c"main"),
         ];
         // gfx2d3: 40-byte vertices, prim's 24 and the quad's texture rectangle (edges.rs)
         let binding = [vk::VertexInputBindingDescription::default().binding(0).stride(VERTEX_STRIDE as u32).input_rate(vk::VertexInputRate::VERTEX)];
@@ -1440,8 +1717,12 @@ impl Renderer {
                     width,
                     height,
                     vk::Format::R8G8B8A8_UNORM,
-                    // gfx-perf: TRANSFER_SRC, read back when a headless run asks
-                    vk::ImageUsageFlags::SAMPLED | vk::ImageUsageFlags::TRANSFER_DST | vk::ImageUsageFlags::TRANSFER_SRC,
+                    // gfx-perf: TRANSFER_SRC, read back when a headless run asks;
+                    // COLOR_ATTACHMENT, FSR renders its upscale into it (fsr.rs)
+                    vk::ImageUsageFlags::SAMPLED
+                        | vk::ImageUsageFlags::TRANSFER_DST
+                        | vk::ImageUsageFlags::TRANSFER_SRC
+                        | vk::ImageUsageFlags::COLOR_ATTACHMENT,
                     vk::ImageAspectFlags::COLOR,
                 )?;
                 self.present[disp].push(image);
@@ -1553,9 +1834,30 @@ impl Renderer {
     ) -> Result<Output, String> {
         let _t = crate::perf::scope(crate::perf::C::Render); // gfx-perf
         let t_prepare = crate::perf::scope(crate::perf::C::RenderPrepare); // gfx-perf
+        if self.pending_readback.is_some() {
+            return Err("a deferred readback is still in flight".into());
+        }
         self.settle(); // gfx-perf: the last frame's buffers are free again
         self.uploads.recording = false;
         self.uploads_free();
+        // gfx-perf: FSR — display 0 rendered at 1/scale of its size and
+        // upscaled into the present image (fsr.rs). Only presented,
+        // single-sampled frames starting from a clear or the kept picture:
+        // hybrid frames (an emulated picture underneath, uploaded at the
+        // full size) and readbacks keep the full size.
+        let fsr_scale = match (fsr::scale(), disp, &finish, &start) {
+            (Some(s), 0, Finish::Present, Start::Clear(_) | Start::Keep) => Some(s),
+            _ => None,
+        };
+        let (full_w, full_h) = (width, height);
+        let (width, height, scale) = match fsr_scale {
+            Some(s) => (
+                ((width as f32 / s).round() as u32).max(1),
+                ((height as f32 / s).round() as u32).max(1),
+                scale / s,
+            ),
+            None => (width, height, scale),
+        };
         self.frame += 1;
         if disp == 0 {
             crate::vsprog::top_render(); // introfps: dev, FATES_VSPROG_ALT
@@ -1564,12 +1866,17 @@ impl Renderer {
         let pixels = (width * height * 4) as u64;
         self.ensure(3, pixels)?;
         // msaa: the samples this frame is drawn with (1: exactly as before)
-        let samples = self.msaa_samples(disp, scale);
+        let samples = if fsr_scale.is_some() { 1 } else { self.msaa_samples(disp, scale) }; // gfx-perf: FSR frames draw with one sample
         let samples = if samples > 1 && self.msaa_ensure(width, height, samples).map_err(|e| eprintln!("gfx-msaa: {e}; drawn with one sample")).is_err() { 1 } else { samples };
         if crate::perf::var_os("FATES_GFX_MSAA_TRACE").is_some() {
             let s = match start { Start::Clear(_) => "clear", Start::Keep => "keep", Start::Pixels(_) => "pixels", Start::View(..) => "view" };
-            let f = match finish { Finish::Readback => "readback", Finish::Present => "present", Finish::Keep => "keep" };
+            let f = match finish { Finish::Readback => "readback", Finish::ReadbackDeferred => "readback-deferred", Finish::Present => "present", Finish::Keep => "keep" };
             eprintln!("gfx-msaa-trace: {} frame {} disp {disp} {width}x{height} samples {samples} start {s} finish {f} draws {} shaded {} posts {}", self.name, self.frame, draws.len(), draws.iter().filter(|d| d.shaded.is_some()).count(), draws.iter().filter(|d| d.post.is_some()).count());
+        }
+        // gfx-perf: FATES_GFX_DRAW_STATS=1 sums each display's draws and the
+        // uber-shader features they use, every 120 frames as `gfx-draw-stats`.
+        if crate::perf::var("FATES_GFX_DRAW_STATS").is_ok_and(|v| v == "1") {
+            draw_stats(disp, scale, draws);
         }
 
         // geometry and parameters for every draw
@@ -1674,6 +1981,7 @@ impl Renderer {
                 depth_write: d.depth_write,
                 cull: d.cull,
                 samples: samples as u8, // msaa
+                variant: draw_variant(d, scale), // gfx-perf
             };
             let pipeline = self.pipeline(key)?;
             let mut views = [vk::ImageView::null(); 3];
@@ -2009,7 +2317,8 @@ impl Renderer {
             color,
             vk::ImageAspectFlags::COLOR,
             vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL,
-            vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
+            // gfx-perf: FSR samples the target in its upscale pass instead
+            if fsr_scale.is_some() { vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL } else { vk::ImageLayout::TRANSFER_SRC_OPTIMAL },
         );
         drop(t_record); // gfx-perf
         self.uploads.recording = false;
@@ -2030,38 +2339,74 @@ impl Renderer {
                 }
                 let _t = crate::perf::scope(crate::perf::C::Readback); // gfx-perf
                 let mut out = vec![0u8; pixels as usize];
-                unsafe { std::ptr::copy_nonoverlapping(self.staging.as_ref().unwrap().ptr, out.as_mut_ptr(), pixels as usize) };
+                unsafe { std::ptr::copy_nonoverlapping(self.staging.as_ref().unwrap().ptr, out.as_mut_ptr(), pixels as usize) }
                 Output::Pixels(out)
             }
-            Finish::Present => {
-                let (image, view) = self.present_image(disp, width, height)?;
-                self.barrier(image, vk::ImageAspectFlags::COLOR, vk::ImageLayout::UNDEFINED, vk::ImageLayout::TRANSFER_DST_OPTIMAL);
-                let region = vk::ImageCopy::default()
-                    .src_subresource(vk::ImageSubresourceLayers { aspect_mask: vk::ImageAspectFlags::COLOR, mip_level: 0, base_array_layer: 0, layer_count: 1 })
-                    .dst_subresource(vk::ImageSubresourceLayers { aspect_mask: vk::ImageAspectFlags::COLOR, mip_level: 0, base_array_layer: 0, layer_count: 1 })
-                    .extent(vk::Extent3D { width, height, depth: 1 });
+            Finish::ReadbackDeferred => {
                 unsafe {
-                    self.device.cmd_copy_image(
+                    self.device.cmd_copy_image_to_buffer(
                         self.commands,
                         color,
                         vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
-                        image,
-                        vk::ImageLayout::TRANSFER_DST_OPTIMAL,
-                        &[region],
+                        sbuf,
+                        &[copy_region(width, height, vk::ImageAspectFlags::COLOR)],
                     );
                 }
-                self.barrier(image, vk::ImageAspectFlags::COLOR, vk::ImageLayout::TRANSFER_DST_OPTIMAL, vk::ImageLayout::GENERAL);
-                // gfx-perf: not waited for. The presenter samples the image
-                // on the same queue, after the barrier above in submission
-                // order; the next render waits before reusing anything.
-                // FATES_GFX_PRESENT_WAIT=1 waits as before.
-                if present_wait() {
-                    let _t = crate::perf::scope(crate::perf::C::Wait);
-                    self.submit_and_wait()?;
+                // gfx-perf: submitted, not waited for; the fence is polled
+                // by `take_readback` (the game's thread must not block on it)
+                self.submit()?;
+                self.pending_readback = Some(pixels as usize);
+                Output::Pending
+            }
+            Finish::Present => {
+                // gfx-perf: FSR — the low-res target is upscaled into the
+                // present image instead of copied into it
+                if fsr_scale.is_some() {
+                    if self.fsr.is_none() {
+                        self.fsr = Some(fsr::Fsr::new(self)?);
+                    }
+                    let mut f = self.fsr.take().unwrap();
+                    let color_view = self.targets[disp].as_ref().unwrap().color.view;
+                    let r = f.upscale(self, disp, color, color_view, width, height, full_w, full_h);
+                    self.fsr = Some(f);
+                    let (_image, view) = r?;
+                    if present_wait() {
+                        let _t = crate::perf::scope(crate::perf::C::Wait);
+                        self.submit_and_wait()?;
+                    } else {
+                        self.submit()?;
+                    }
+                    Output::Screen(view, full_w, full_h)
                 } else {
-                    self.submit()?;
+                    let (image, view) = self.present_image(disp, width, height)?;
+                    self.barrier(image, vk::ImageAspectFlags::COLOR, vk::ImageLayout::UNDEFINED, vk::ImageLayout::TRANSFER_DST_OPTIMAL);
+                    let region = vk::ImageCopy::default()
+                        .src_subresource(vk::ImageSubresourceLayers { aspect_mask: vk::ImageAspectFlags::COLOR, mip_level: 0, base_array_layer: 0, layer_count: 1 })
+                        .dst_subresource(vk::ImageSubresourceLayers { aspect_mask: vk::ImageAspectFlags::COLOR, mip_level: 0, base_array_layer: 0, layer_count: 1 })
+                        .extent(vk::Extent3D { width, height, depth: 1 });
+                    unsafe {
+                        self.device.cmd_copy_image(
+                            self.commands,
+                            color,
+                            vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
+                            image,
+                            vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+                            &[region],
+                        );
+                    }
+                    self.barrier(image, vk::ImageAspectFlags::COLOR, vk::ImageLayout::TRANSFER_DST_OPTIMAL, vk::ImageLayout::GENERAL);
+                    // gfx-perf: not waited for. The presenter samples the image
+                    // on the same queue, after the barrier above in submission
+                    // order; the next render waits before reusing anything.
+                    // FATES_GFX_PRESENT_WAIT=1 waits as before.
+                    if present_wait() {
+                        let _t = crate::perf::scope(crate::perf::C::Wait);
+                        self.submit_and_wait()?;
+                    } else {
+                        self.submit()?;
+                    }
+                    Output::Screen(view, width, height)
                 }
-                Output::Screen(view, width, height)
             }
             Finish::Keep => {
                 self.submit()?; // gfx-perf
@@ -2126,8 +2471,12 @@ impl Drop for Renderer {
         if let Some(g) = self.shaded.as_mut() {
             let device = self.device.clone();
             g.progs.stop(&device);
+            g.pipe_stop(); // gfx-perf: the specialized-pipeline worker too
         }
         let _ = zakuro_gpu::wait_idle(&self.device); // smooth: keeps off the present thread
+        if let Some(mut f) = self.fsr.take() {
+            f.destroy(self); // gfx-perf
+        }
         self.msaa_destroy(); // msaa
         self.gpu_time_destroy(); // msaa
         let textures: Vec<_> = self.textures.drain().map(|(_, t)| t).collect();
@@ -2180,7 +2529,9 @@ impl Drop for Renderer {
                 self.device.destroy_sampler(s, None); // hdpacks
             }
             self.device.destroy_shader_module(self.vs, None);
-            self.device.destroy_shader_module(self.fs, None);
+            for (_, m) in self.fs.drain() {
+                self.device.destroy_shader_module(m, None);
+            }
             self.device.destroy_descriptor_pool(self.descriptor_pool, None);
             self.device.destroy_pipeline_layout(self.layout, None);
             self.device.destroy_descriptor_set_layout(self.set_layout, None);
@@ -2225,6 +2576,39 @@ impl Drop for Realloc {
     fn drop(&mut self) {
         if self.3.elapsed() > std::time::Duration::from_micros(300) {
             zakuro_gpu::smooth::since("realloc", self.3, self.0 as i64, (self.1 as f64) * 10000.0 + self.2 as f64);
+        }
+    }
+}
+
+#[cfg(test)]
+mod variant_tests {
+    use super::*;
+
+    #[test]
+    fn the_full_variant_is_the_uber_shader() {
+        assert_eq!(
+            fragment_glsl(V_FRAGDEPTH | V_ALPHATEST | V_T1 | V_T2 | V_SHARP | V_BILINEAR),
+            FRAGMENT_GLSL.replace("\r\n", "\n")
+        );
+    }
+
+    #[test]
+    fn the_bare_variant_cuts_every_piece() {
+        let s = fragment_glsl(0);
+        assert!(!s.contains("gl_FragDepth"), "frag depth write still present");
+        assert!(!s.contains("discard"), "alpha test discard still present");
+        assert!(!s.contains("sampler2D(tex1"), "t1 fetch still present");
+        assert!(!s.contains("sampler2D(tex2"), "t2 fetch still present");
+        assert!(!s.contains("textureQueryLevels"), "sampling blocks still present");
+        assert!(s.contains("sampler2D(tex0"), "t0 fetch must stay");
+        assert!(s.len() < FRAGMENT_GLSL.len());
+    }
+
+    #[test]
+    fn every_variant_compiles() {
+        for v in 0..64u8 {
+            let s = fragment_glsl(v);
+            glsl_to_spirv(&s, naga::ShaderStage::Fragment).unwrap_or_else(|e| panic!("variant {v}: {e}"));
         }
     }
 }

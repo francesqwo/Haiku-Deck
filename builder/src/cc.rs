@@ -810,6 +810,10 @@ fn compile_one(gcc: &Path, dir: &Path, source: &str, header: Option<&str>, task:
     if let Some(header) = header {
         command.arg("-include").arg(header);
     }
+    if cfg!(unix) {
+        // the module links into a shared library on unix
+        command.arg("-fPIC");
+    }
     command.arg("-c").arg(source).arg("-o").arg(&object).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
     let started = Instant::now();
     // HAIKU_SETUP_TEST_STALL=<file>: its first try is never let run (a test
@@ -1020,6 +1024,7 @@ impl Process {
     fn usage(&self) -> Option<(u64, Duration)> {
         // HAIKU_SETUP_TEST_NO_CPU=1: the job reports nothing, as under Wine
         // (issue #17's log: every compiler at 0 s and 0 MB; a test)
+        #[cfg(windows)]
         if std::env::var("HAIKU_SETUP_TEST_NO_CPU").is_ok_and(|v| v == "1") {
             return self.job.as_ref().map(|_| (0, Duration::ZERO));
         }

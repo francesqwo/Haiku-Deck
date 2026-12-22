@@ -12,7 +12,7 @@ mod jit;
 /// `run()` that replaces the interpreter's in the native renderer's
 /// shade.vert, or why it stays interpreted (glsl.rs `translate_run`).
 #[cfg(feature = "vulkan")]
-pub fn translate_native_run(words: &[u32], entry_point: u32) -> Result<String, String> {
+pub fn translate_native_run(words: &[u32], entry_point: u32) -> Result<(String, u16), String> {
     if words.len() < PROGRAM_SIZE + DESCRIPTOR_SIZE || entry_point as usize >= PROGRAM_SIZE {
         return Err("not a whole program".to_owned());
     }
