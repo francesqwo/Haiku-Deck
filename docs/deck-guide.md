@@ -63,7 +63,7 @@ HaikuDeck-EUR-144/
 ## Renderer features added in this fork
 
 All features are in the engine's renderer code (`source/gfx/src/` and
-`vendor/zakuro/`), default in v12 where noted, and can be switched off for
+`vendor/zakuro/`), enabled by default where noted, and can be switched off for
 A/B testing.
 
 ### Per-vertex lighting (`pvl.rs`)
