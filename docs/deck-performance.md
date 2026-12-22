@@ -269,7 +269,7 @@ at 853×480 before optimizations.
   256), 0 spills (was 238 SGPR/114 VGPR), 14 subgroups/SIMD (was 4), 19 VS
   programs compiled vs 47. Battle/dialogue replay frames stayed ~38-41 ms
   (noise-limited, visual check clean); key benefit is occupancy/compile
-  size headroom. v12 bundle: Haiku.bin.v12, launch-v12*.sh. Next: H2
+  size headroom. v12 bundle (now `Haiku.bin`, launch-profiling.sh / launch-mako.sh). Next: H2
   shadow blur + `FATES_DRAWDIST=1` A/B.
 - 2026-12-22 (v12 follow-ups): `FATES_DRAWDIST=1` + `FATES_DRAWDIST_LOG=1`
   replay reached a lighter battle/dialogue segment (155 shaded draws, grass
@@ -288,5 +288,5 @@ at 853×480 before optimizations.
   H2 GPU-resident shadow blur would save <1 ms per frame on average — not
   worth the refactor. v12 packaged as the bundle default: `Haiku.bin` is
   now the v12 binary, `launch.sh` is the production entry (native, FIFO),
-  `launch-v12.sh` profiling, `launch-v12-mako.sh` optional MAKO; old
-  v2–v11 test binaries and launchers removed (Haiku.bin.v12 kept).
+  `launch-profiling.sh` profiling, `launch-mako.sh` optional MAKO; old
+  v2–v11 test binaries and launchers removed (v12 is the only build now).

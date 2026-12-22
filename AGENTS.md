@@ -36,10 +36,10 @@ Timings depend on cache warmth and load speed; prefer polling the game log for
 
 ## Performance testing notes
 
-- Profiling launch: `launch-v12.sh` (native 853×480, FSR off, `FATES_GFX_PVL=1`,
+- Profiling launch: `launch-profiling.sh` (native 853×480, FSR off, `FATES_GFX_PVL=1`,
   translated + scalarized vertex programs, `FATES_GFX_FASTMUL` on, async shadow
   readback; draw stats, GPU timing, perf summary, smooth log and MangoHud).
-  `launch-v12-mako.sh` adds optional external MAKO 2× frame generation.
+  `launch-mako.sh` adds optional external MAKO 2× frame generation.
 - Logs: game log `userdata/haiku/haiku.log`; run stdout carries
   `gfx-draw-stats:`, `gfx-gpu-time:`, `gfx-perf:`; per-frame timing is written
   to `FATES_SMOOTH_LOG` (default `/tmp/haiku-smooth.log`).

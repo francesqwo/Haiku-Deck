@@ -29,10 +29,10 @@ The Steam Deck release bundle is a folder laid out like this:
 ```
 HaikuDeck-EUR-144/
   Haiku -> launch.sh        entry point (add this to Steam as a Non-Steam Game)
-  Haiku.bin                 engine binary (v12)
+  Haiku.bin                 engine binary
   launch.sh                 production launch: native graphics, FIFO present, PVL on
-  launch-v12.sh             profiling launch: draw stats, GPU times, MangoHud, perf log
-  launch-v12-mako.sh        optional MAKO 2x frame generation (runs setup if missing)
+  launch-profiling.sh             profiling launch: draw stats, GPU times, MangoHud, perf log
+  launch-mako.sh        optional MAKO 2x frame generation (runs setup if missing)
   setup.sh                  Linux/Deck setup wizard (optional MAKO, default on)
   runtime/lib64/            bundled glibc loader/libraries for older SteamOS
   games/<version>/          game files you built from your own dump (not in repo)
@@ -40,7 +40,7 @@ HaikuDeck-EUR-144/
 ```
 
 - Run `./launch.sh` (or the `Haiku` symlink) from Konsole to see errors.
-- The first run of `launch.sh` / `launch-v12.sh` opens the setup wizard
+- The first run of `launch.sh` / `launch-profiling.sh` opens the setup wizard
   (`setup.sh`): its **MAKO frame generation** component is checked by default
   and, if accepted, downloads the latest MAKO Renderer Linux archive from the
   MAKO project on GitHub and installs it into `~/.local` (no game files or
@@ -57,7 +57,7 @@ HaikuDeck-EUR-144/
   `resolution = 2` (2× the 3DS 400×240), `full_draw_distance = false`,
   `fps_cap = 30`, `smooth_30fps = true`. Existing settings files are never
   overwritten; these only fill in missing values.
-- To see performance stats on screen, run `launch-v12.sh` (MangoHud overlay and
+- To see performance stats on screen, run `launch-profiling.sh` (MangoHud overlay and
   per-120-frame draw stats/GPU times) or set `MANGOHUD=1` yourself.
 
 ## Renderer features added in this fork
@@ -79,7 +79,7 @@ attenuation, spotlights and specular as Gouraud approximations (closer to what
 the 3DS did). Mode-3 pipelines are baked per config on the pipeline worker and
 their fragment words persist in `fates-gfx-words.bin`.
 
-- `FATES_GFX_PVL=1` strict — default in `launch.sh` / `launch-v12.sh`
+- `FATES_GFX_PVL=1` strict — default in `launch.sh` / `launch-profiling.sh`
 - `FATES_GFX_PVL=2` relaxed
 - `FATES_GFX_PVL=0` or unset — off (per-pixel lighting only)
 
@@ -110,7 +110,7 @@ it is ready. Dead interpreter helpers are stripped from translated shaders.
 - `FATES_VSPROG_ALT=1` alternates translated/interpreted top renders for A/B
   (with `FATES_VSPROG_PROBE=<name>`, dev only)
 
-### Scalarized vertex program state (v12, `vsprog.rs`)
+### Scalarized vertex program state (`vsprog.rs`)
 
 Translated programs originally kept the interpreter's 16-entry `inputs`,
 `temps` and `outputs` `vec4` arrays. Constant-index accesses are now rewritten
@@ -162,7 +162,7 @@ MAKO installation you obtain and install yourself.
 How to set it up:
 
 1. Run `./setup.sh` (or simply the first launch of `launch.sh` /
-   `launch-v12.sh`). The wizard's **MAKO frame generation** component is
+   `launch-profiling.sh`). The wizard's **MAKO frame generation** component is
    checked by default. Clicking **Continue** downloads the latest official
    MAKO Renderer Linux archive from the MAKO project on GitHub
    (<https://github.com/eugeniosegala/MAKO>) and unpacks it into `~/.local`
@@ -180,10 +180,10 @@ How to set it up:
    - unpack it as a `mako/` folder beside the Haiku executable.
 3. Once installed, MAKO is found and enabled by default on every launch (set
    `FATES_MAKO=0` or `DISABLE_MAKO=1` to turn it off). Launch with
-   `./launch-v12-mako.sh` to force the setup step if it is missing and to add
-   the fps overlay; `launch-v12-mako.sh` forwards to `launch-v12.sh`. You can
+   `./launch-mako.sh` to force the setup step if it is missing and to add
+   the fps overlay; `launch-mako.sh` forwards to `launch-profiling.sh`. You can
    also set `FATES_MAKO=1` and `FATES_MAKO_DIR=<prefix>` yourself with
-   `launch.sh` or `launch-v12.sh`.
+   `launch.sh` or `launch-profiling.sh`.
 4. Check the game's stdout or `userdata/haiku/haiku.log` for
    `MAKO Renderer: render layer active; identity=VK_LAYER_MAKO_render`; with
    `FATES_MAKO_OVERLAY=1` MAKO's fps overlay appears while it is active.
@@ -242,7 +242,7 @@ higher real frame rate. Use it if you prefer smoother presentation.
 - `FATES_GFX_BAKE_THREADS=n` — naga bake pool size (default 3)
 - `MANGOHUD=1` — MangoHud overlay if installed
 
-`launch-v12.sh` turns on draw stats, GPU timing, the perf profiler, the smooth
+`launch-profiling.sh` turns on draw stats, GPU timing, the perf profiler, the smooth
 log and MangoHud for profiling. The game log is
 `<bundle>/userdata/haiku/haiku.log`; the engine's caches are under the bundle's
 `cache`/`games/<version>/cache/haiku/pipelines/` (`fates-gfx.bin`,
@@ -268,7 +268,7 @@ repository or a release. Upstream's Windows build notes below
 still apply to the upstream code; the Linux port builds `game.so` instead of
 `game.dll`.
 
-When testing renderer changes on a Deck: launch via `launch-v12.sh`, note the
+When testing renderer changes on a Deck: launch via `launch-profiling.sh`, note the
 warm-cache numbers, and A/B one knob at a time (`FATES_GFX_VSCALAR=0`,
 `FATES_GFX_FASTMUL=0`, `FATES_GFX_PVL=0/2`, `FATES_GFX_SHADOW_ASYNC=0`,
 `FATES_VSPROG=0`), checking both `gfx-draw-stats`/`gfx-gpu-time` and a visual
@@ -277,7 +277,7 @@ automated perf runs (`Enter ×6 → Left Ctrl to skip the movie → Enter → ba
 
 ## Measured performance and known limits
 
-On a stock Steam Deck at native 853×480 (FSR off, v12):
+On a stock Steam Deck at native 853×480 (FSR off):
 - light scenes/menus hold the 30 fps cap (GPU p50 ~1–10 ms);
 - the heavy 3D battle/dialogue map (~200–270 shaded draws, ~90k indices) runs
   ~33–40 ms per frame (~25–30 real fps) in settled frames, with first-entry

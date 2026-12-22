@@ -24,11 +24,11 @@ performance work. User-facing documentation and environment variables are in
 
 ## Final state (v12, 2026-12-22)
 
-- Bundle default is v12: `Haiku.bin` is the v12 engine, `launch.sh` (through
-  the `Haiku` symlink) is the production entry, `launch-v12.sh` is the
-  profiling launch, `launch-v12-mako.sh` enables optional MAKO 2× frame
+- Current bundle: `Haiku.bin` is the engine, `launch.sh` (through
+  the `Haiku` symlink) is the production entry, `launch-profiling.sh` is the
+  profiling launch, `launch-mako.sh` enables optional MAKO 2× frame
   generation from a user-supplied MAKO install. Old v2–v11 test binaries were
-  removed (`Haiku.bin.v12` kept beside `Haiku.bin`).
+  removed; `v12` is the internal name of this build in the measurement log.
 - Production defaults: native 853×480, FSR off, FIFO present, per-vertex
   lighting strict (`FATES_GFX_PVL=1`), translated + scalarized vertex programs,
   fast vertex multiply, async shadow readback.

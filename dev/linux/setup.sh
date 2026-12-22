@@ -11,7 +11,7 @@
 #
 # Usage:
 #   setup.sh                 show the setup wizard (MAKO option checked by default)
-#   setup.sh --mako-only     only offer/set up MAKO (used by launch-v12-mako.sh)
+#   setup.sh --mako-only     only offer/set up MAKO (used by launch-mako.sh)
 #   setup.sh --install-mako  install/update MAKO without asking
 #   setup.sh --prefix DIR    install prefix (default: $HOME/.local)
 #   setup.sh --help
@@ -156,7 +156,7 @@ install_mako() {
         ver=$(cat "$PREFIX/MAKO-Renderer-version.txt" 2>/dev/null || true)
         show_message "Haiku-Deck setup" "MAKO Renderer is already installed in $PREFIX${ver:+ (v$ver)}.
 
-Use ./launch-v12-mako.sh (or launch.sh) to play with it.
+Use ./launch-mako.sh (or launch.sh) to play with it.
 Set FATES_MAKO=0 to turn it off."
         return 0
     fi
@@ -208,7 +208,7 @@ Set FATES_MAKO=0 to turn it off."
     fi
     show_message "Haiku-Deck setup" "MAKO Renderer $tag installed into $PREFIX.
 
-Launch with ./launch-v12-mako.sh (fps overlay), or ./launch.sh (MAKO is
+Launch with ./launch-mako.sh (fps overlay), or ./launch.sh (MAKO is
 enabled by default once installed; set FATES_MAKO=0 to turn it off).
 
 MAKO is not part of Haiku; keep its license/notices and follow its terms."
